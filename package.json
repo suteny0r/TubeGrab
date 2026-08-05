@@ -1,8 +1,8 @@
 {
   "name": "youtube-audio-downloader",
   "productName": "TubeGrab",
-  "version": "1.0.0",
-  "description": "Download audio from any YouTube URL",
+  "version": "1.1.0",
+  "description": "Download audio or video from any YouTube URL",
   "author": "TubeGrab",
   "main": "main.js",
   "scripts": {

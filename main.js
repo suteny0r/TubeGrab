@@ -213,46 +213,74 @@ function ytdlpEnv() {
   };
 }
 
+const VIDEO_QUALITY_SELECTORS = {
+  best: 'bestvideo*+bestaudio/best',
+  '2160': 'bestvideo[height<=2160]+bestaudio/best[height<=2160]',
+  '1440': 'bestvideo[height<=1440]+bestaudio/best[height<=1440]',
+  '1080': 'bestvideo[height<=1080]+bestaudio/best[height<=1080]',
+  '720': 'bestvideo[height<=720]+bestaudio/best[height<=720]',
+  '480': 'bestvideo[height<=480]+bestaudio/best[height<=480]',
+  '360': 'bestvideo[height<=360]+bestaudio/best[height<=360]'
+};
+
+const AUDIO_QUALITY_MAP = {
+  best: '0',
+  '320K': '320K',
+  '256K': '256K',
+  '192K': '192K',
+  '128K': '128K',
+  worst: '9'
+};
+
 function buildArgs(settings) {
   const args = ['--newline'];
   args.push(settings.playlist ? '--yes-playlist' : '--no-playlist');
 
-  if (settings.formatId) {
-    args.push('-f', String(settings.formatId));
+  const type = settings.type || 'audio';
+
+  if (type === 'video') {
+    if (settings.formatId && settings.formatId !== 'best') {
+      args.push('-f', settings.formatId + '+bestaudio/best');
+    } else {
+      args.push('-f', VIDEO_QUALITY_SELECTORS[settings.videoQuality] || VIDEO_QUALITY_SELECTORS.best);
+    }
+    args.push('--merge-output-format', 'mp4');
+  } else if (type === 'both') {
+    if (settings.formatId && settings.formatId !== 'best') {
+      args.push('-f', settings.formatId + '+bestaudio/best');
+    } else {
+      args.push('-f', VIDEO_QUALITY_SELECTORS[settings.videoQuality] || VIDEO_QUALITY_SELECTORS.best);
+    }
+    args.push('--merge-output-format', 'mp4');
   } else {
-    args.push('-x');
+    if (settings.formatId) {
+      args.push('-f', String(settings.formatId));
+    } else {
+      args.push('-x');
 
-    const audioQualityMap = {
-      best: '0',
-      '320K': '320K',
-      '256K': '256K',
-      '192K': '192K',
-      '128K': '128K',
-      worst: '9'
-    };
-
-    switch (settings.format) {
-      case 'wav':
-        args.push('--audio-format', 'wav');
-        break;
-      case 'flac':
-        args.push('--audio-format', 'flac');
-        break;
-      case 'aac':
-        args.push('--audio-format', 'aac');
-        break;
-      case 'opus':
-        args.push('--audio-format', 'opus');
-        break;
-      case 'm4a':
-        args.push('--audio-format', 'm4a');
-        if (settings.quality !== 'best') args.push('--audio-quality', audioQualityMap[settings.quality]);
-        break;
-      case 'mp3':
-      default:
-        args.push('--audio-format', 'mp3');
-        args.push('--audio-quality', audioQualityMap[settings.quality] || '0');
-        break;
+      switch (settings.format) {
+        case 'wav':
+          args.push('--audio-format', 'wav');
+          break;
+        case 'flac':
+          args.push('--audio-format', 'flac');
+          break;
+        case 'aac':
+          args.push('--audio-format', 'aac');
+          break;
+        case 'opus':
+          args.push('--audio-format', 'opus');
+          break;
+        case 'm4a':
+          args.push('--audio-format', 'm4a');
+          if (settings.quality !== 'best') args.push('--audio-quality', AUDIO_QUALITY_MAP[settings.quality]);
+          break;
+        case 'mp3':
+        default:
+          args.push('--audio-format', 'mp3');
+          args.push('--audio-quality', AUDIO_QUALITY_MAP[settings.quality] || '0');
+          break;
+      }
     }
   }
 
@@ -307,17 +335,29 @@ function currentAuth() {
 }
 
 function parseFormats(output) {
-  const formats = [];
+  const audio = [];
+  const video = [];
   const seen = new Set();
   for (const raw of output.split(/\r?\n/)) {
     const line = raw.trim();
-    const m = line.match(/^(\S+)\s+(\S+)\s+audio\s+only\b/i);
-    if (!m) continue;
-    if (seen.has(m[1])) continue;
-    seen.add(m[1]);
-    formats.push({ code: m[1], ext: m[2], desc: line.replace(/\s+/g, ' ') });
+    if (!line || seen.has(line)) continue;
+    seen.add(line);
+    const audioM = line.match(/^(\S+)\s+(\S+)\s+audio\s+only\b/i);
+    if (audioM) {
+      audio.push({ code: audioM[1], ext: audioM[2], desc: line.replace(/\s+/g, ' ') });
+      continue;
+    }
+    const videoM = line.match(/^(\S+)\s+(\S+)\s+(\d{3,5}x\d{3,5})\s+(\d+)\s/);
+    if (videoM) {
+      video.push({
+        code: videoM[1],
+        ext: videoM[2],
+        res: videoM[3],
+        desc: line.replace(/\s+/g, ' ')
+      });
+    }
   }
-  return formats;
+  return { audio, video };
 }
 
 function listFormats(url, playlist) {
@@ -758,6 +798,77 @@ function parseProgress(line) {
   return out;
 }
 
+function statOr0(p) {
+  try {
+    return fs.statSync(p).size;
+  } catch {
+    return 0;
+  }
+}
+
+function audioCodecArgs(fmt, quality) {
+  const k = String(quality || 'best').toLowerCase();
+  const kbps = k.endsWith('k') ? k : k + 'k';
+  if (fmt === 'mp3') {
+    if (quality === 'best') return ['-c:a', 'libmp3lame', '-q:a', '0'];
+    if (quality === 'worst') return ['-c:a', 'libmp3lame', '-q:a', '9'];
+    return ['-c:a', 'libmp3lame', '-b:a', kbps];
+  }
+  if (fmt === 'wav') return ['-c:a', 'pcm_s16le'];
+  if (fmt === 'flac') return ['-c:a', 'flac'];
+  if (fmt === 'opus') return ['-c:a', 'libopus', '-b:a', quality === 'best' ? '160k' : kbps];
+  return ['-c:a', 'aac', '-b:a', quality === 'best' ? '256k' : kbps];
+}
+
+function extractAudioFromVideo(job) {
+  const mp4 = job.finalFile;
+  const fmt = job.settings.format || 'mp3';
+  const quality = job.settings.quality || 'best';
+  const audioPath = mp4.replace(/\.\w+$/, '') + '.' + fmt;
+  const ff = path.join(RESOURCES_BIN, 'ffmpeg.exe');
+  const args = ['-y', '-i', mp4, '-vn', ...audioCodecArgs(fmt, quality), audioPath];
+  send('download:converting', { id: job.id, file: audioPath });
+  return new Promise((resolve) => {
+    const child = spawn(ff, args, { windowsHide: true });
+    child.on('error', () => resolve());
+    child.on('exit', () => resolve());
+  }).then(() => {
+    if (fs.existsSync(audioPath)) job.audioFile = audioPath;
+  });
+}
+
+function pushHistory(entries) {
+  const history = loadConfig().history || [];
+  history.unshift(...entries);
+  saveConfig({ history: history.slice(0, 100) });
+}
+
+function finishJob(job) {
+  const file = job.finalFile || null;
+  const size = statOr0(file);
+  if (job.audioFile) {
+    const audioSize = statOr0(job.audioFile);
+    pushHistory([
+      {
+        name: path.basename(job.audioFile),
+        path: job.audioFile,
+        size: audioSize,
+        format: job.settings.format || 'mp3',
+        at: Date.now()
+      },
+      { name: path.basename(file), path: file, size, format: 'mp4', at: Date.now() }
+    ]);
+    send('download:done', { id: job.id, file: job.audioFile, dir: job.outDir, size: audioSize, url: job.url });
+  } else if (file) {
+    pushHistory([
+      { name: path.basename(file), path: file, size, format: job.format, at: Date.now() }
+    ]);
+    send('download:done', { id: job.id, file, dir: job.outDir, size, url: job.url });
+  } else {
+    send('download:done', { id: job.id, file: null, dir: job.outDir, size, url: job.url });
+  }
+}
+
 function handleExit(job, code) {
   if (activeJob === job) activeJob = null;
   if (!job) return;
@@ -767,27 +878,11 @@ function handleExit(job, code) {
     return;
   }
   if (code === 0) {
-    let file = job.finalFile || null;
-    let size = 0;
-    if (file && fs.existsSync(file)) {
-      try {
-        size = fs.statSync(file).size;
-      } catch {}
+    if (job.settings.type === 'both' && job.finalFile && fs.existsSync(job.finalFile)) {
+      extractAudioFromVideo(job).then(() => finishJob(job));
+      return;
     }
-    if (file) {
-      const history = loadConfig().history || [];
-      history.unshift({
-        name: path.basename(file),
-        path: file,
-        size,
-        format: job.format,
-        at: Date.now()
-      });
-      saveConfig({ history: history.slice(0, 100) });
-      send('download:done', { id: job.id, file, dir: job.outDir, size, url: job.url });
-    } else {
-      send('download:done', { id: job.id, file: null, dir: job.outDir, size, url: job.url });
-    }
+    finishJob(job);
   } else {
     const msg = job.lastError || `yt-dlp exited with code ${code}`;
     send('download:error', { id: job.id, message: msg });
@@ -798,7 +893,8 @@ function handleExit(job, code) {
             id: job.id,
             url: job.url,
             requested: job.settings.format || '',
-            formats: res.formats
+            audio: res.formats.audio,
+            video: res.formats.video
           });
         }
       });
@@ -823,9 +919,11 @@ ipcMain.handle('app:get-state', () => {
     ytdlpPath: ytdlpPath || resolveYtDlp(),
     ytdlpBundled: !!bundled,
     outDir,
+    type: cfg.type || 'audio',
     format: cfg.format || 'mp3',
     formatId: cfg.formatId || null,
     quality: cfg.quality || 'best',
+    videoQuality: cfg.videoQuality || 'best',
     playlist: !!cfg.playlist,
     metadata: cfg.metadata !== false,
     thumbnail: !!cfg.thumbnail,
@@ -951,6 +1049,13 @@ function launchDownload(settings, auth) {
       let dest = line.match(/^\[download\]\s+Destination:\s+(.+)$/);
       if (dest) job.finalFile = dest[1].trim();
 
+      let merger = line.match(/^\[Merger\]\s+Merging formats into\s+"(.+)"$/);
+      if (merger) {
+        job.finalFile = merger[1].trim();
+        send('download:converting', { id: job.id, file: job.finalFile });
+        continue;
+      }
+
       let conv = line.match(/^\[ExtractAudio\]\s+Destination:\s+(.+)$/);
       if (conv) {
         job.finalFile = conv[1].trim();
@@ -1014,9 +1119,11 @@ function launchDownload(settings, auth) {
 ipcMain.handle('download:start', async (event, settings) => {
   if (activeJob) return { ok: false, error: 'A download is already in progress.' };
   saveConfig({
+    type: settings.type || 'audio',
     format: settings.format || 'mp3',
     formatId: settings.formatId || null,
     quality: settings.quality || 'best',
+    videoQuality: settings.videoQuality || 'best',
     outDir: settings.outDir || ''
   });
   return launchDownload(settings, currentAuth());

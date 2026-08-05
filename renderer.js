@@ -9,6 +9,8 @@ const el = {
   formatSelect: $('format-select'),
   qualitySelect: $('quality-select'),
   formatWarning: $('format-warning'),
+  typeSelect: $('type-select'),
+  videoQualitySelect: $('video-quality-select'),
   folderInput: $('folder-input'),
   folderBtn: $('folder-btn'),
   optPlaylist: $('opt-playlist'),
@@ -101,23 +103,29 @@ function restoreContainerOptions() {
   }
 }
 
+let lastFormatData = { audio: [], video: [] };
+
 function populateFormats(d) {
   containerFormat = state && state.format ? state.format : 'mp3';
-  const formats = d.formats || [];
+  lastFormatData = { audio: d.audio || [], video: d.video || [] };
+  const type = el.typeSelect.value;
+  const wantVideo = type === 'video' || type === 'both';
+  const formats = wantVideo ? lastFormatData.video : lastFormatData.audio;
+  const label = wantVideo ? 'video' : 'audio';
   if (!formats.length) {
     formatListActive = false;
     restoreContainerOptions();
     showFormatWarning(
-      'No downloadable audio formats were found for this video (only images/storyboards are listed). YouTube is likely requiring a PO token for this video; check the log for details.'
+      'No downloadable ' + label + ' formats were found for this video (only images/storyboards are listed). YouTube is likely requiring a PO token for this video; check the log for details.'
     );
-    setStatus('No audio formats available for this video.');
+    setStatus('No ' + label + ' formats available for this video.');
     return;
   }
   formatListActive = true;
   el.formatSelect.innerHTML = '';
   const best = document.createElement('option');
-  best.value = 'code:bestaudio';
-  best.textContent = 'bestaudio - best available audio';
+  best.value = 'code:best';
+  best.textContent = 'best - best available ' + label;
   el.formatSelect.appendChild(best);
   for (const f of formats) {
     const o = document.createElement('option');
@@ -132,7 +140,7 @@ function populateFormats(d) {
   }
   syncQualityVisibility();
   showFormatWarning(
-    'The selected format (' + (d.requested || containerFormat) + ') is not available for this video. Choose one of the available formats, then click Download.'
+    'The selected ' + label + ' format is not available for this video. Choose one of the available formats, then click Download.'
   );
   el.formatSelect.focus();
   setStatus('Format unavailable. Pick a format from the list and click Download again.');
@@ -154,8 +162,24 @@ function qualityVisible() {
   return !FORMATS_WITHOUT_QUALITY.includes(el.formatSelect.value);
 }
 
+function syncTypeVisibility() {
+  const type = el.typeSelect.value;
+  const audioMode = type === 'audio' || type === 'both';
+  const videoMode = type === 'video' || type === 'both';
+  el.formatSelect.closest('.field').style.display = audioMode ? '' : 'none';
+  el.qualitySelect.closest('.field').style.display = audioMode && qualityVisible() ? '' : 'none';
+  el.videoQualitySelect.closest('.field').style.display = videoMode ? '' : 'none';
+  if (!audioMode && el.formatSelect.value.startsWith('code:')) {
+    restoreContainerOptions();
+    formatListActive = false;
+  }
+  showFormatWarning('');
+}
+
 function syncQualityVisibility() {
-  const hide = formatListActive || !qualityVisible();
+  const type = el.typeSelect.value;
+  const audioMode = type === 'audio' || type === 'both';
+  const hide = formatListActive || !qualityVisible() || !audioMode;
   el.qualitySelect.closest('.field').style.display = hide ? 'none' : '';
 }
 
@@ -331,9 +355,11 @@ async function startDownload() {
   const settings = {
     url,
     outDir: el.folderInput.value,
+    type: el.typeSelect.value,
     format: formatListActive ? containerFormat : el.formatSelect.value,
     formatId,
     quality: el.qualitySelect.value,
+    videoQuality: el.videoQualitySelect.value,
     playlist: el.optPlaylist.checked,
     metadata: el.optMetadata.checked,
     thumbnail: el.optThumbnail.checked
@@ -371,12 +397,15 @@ function handleProgress(d) {
 async function init() {
   state = await window.api.getState();
   el.folderInput.value = state.outDir || '';
+  el.typeSelect.value = state.type || 'audio';
   el.formatSelect.value = state.format || 'mp3';
   el.qualitySelect.value = state.quality || 'best';
+  el.videoQualitySelect.value = state.videoQuality || 'best';
   el.optPlaylist.checked = !!state.playlist;
   el.optMetadata.checked = state.metadata !== false;
   el.optThumbnail.checked = !!state.thumbnail;
 
+  syncTypeVisibility();
   syncQualityVisibility();
   renderEngineStatus();
   renderHistory();
@@ -408,6 +437,11 @@ el.formatSelect.addEventListener('change', () => {
   if (FORMATS_WITHOUT_QUALITY.includes(el.formatSelect.value)) {
     el.qualitySelect.value = 'best';
   }
+});
+
+el.typeSelect.addEventListener('change', () => {
+  syncTypeVisibility();
+  syncQualityVisibility();
 });
 
 el.folderBtn.addEventListener('click', async () => {

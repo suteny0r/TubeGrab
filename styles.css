@@ -303,8 +303,12 @@ select {
 
 .grid {
   display: grid;
-  grid-template-columns: 1fr 1fr 2fr;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
   gap: 16px;
+}
+
+.field-folder {
+  grid-column: 1 / -1;
 }
 
 .checks {

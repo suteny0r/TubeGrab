@@ -15,7 +15,7 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>TubeGrab <span class="brand-by">by <a href="https://github.com/suteny0r" target="_blank" rel="noopener">suteny0r</a></span></h1>
-        <p>YouTube audio downloader</p>
+        <p>YouTube audio &amp; video downloader</p>
       </div>
     </div>
     <div class="header-actions">
@@ -43,6 +43,14 @@
     <section class="card">
       <div class="grid">
         <div class="field">
+          <label class="field-label" for="type-select">Download</label>
+          <select id="type-select">
+            <option value="audio" selected>Audio only</option>
+            <option value="video">Video (mp4)</option>
+            <option value="both">Both audio + video</option>
+          </select>
+        </div>
+        <div class="field">
           <label class="field-label" for="format-select">Format</label>
           <select id="format-select">
             <option value="mp3" selected>MP3</option>
@@ -54,7 +62,7 @@
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="quality-select">Quality</label>
+          <label class="field-label" for="quality-select">Audio quality</label>
           <select id="quality-select">
             <option value="best" selected>Best</option>
             <option value="320K">320 kbps</option>
@@ -62,6 +70,18 @@
             <option value="192K">192 kbps</option>
             <option value="128K">128 kbps</option>
             <option value="worst">Lowest</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="video-quality-select">Video quality</label>
+          <select id="video-quality-select">
+            <option value="best" selected>Best</option>
+            <option value="2160">2160p (4K)</option>
+            <option value="1440">1440p</option>
+            <option value="1080">1080p</option>
+            <option value="720">720p</option>
+            <option value="480">480p</option>
+            <option value="360">360p</option>
           </select>
         </div>
         <div class="field field-folder">

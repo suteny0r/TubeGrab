@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
+  />
+  <title>TubeGrab by suteny0r - YouTube Audio Downloader</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1>TubeGrab <span class="brand-by">by <a href="https://github.com/suteny0r" target="_blank" rel="noopener">suteny0r</a></span></h1>
+        <p>YouTube audio downloader</p>
+      </div>
+    </div>
+    <div class="header-actions">
+      <span id="youtube-status" class="youtube-status logged-out">
+        <span class="yt-status-dot"></span>
+        <span id="youtube-status-text">Not signed in</span>
+      </span>
+      <button id="signin-btn" class="btn secondary hidden">Sign in to YouTube</button>
+      <button id="signout-btn" class="btn danger hidden">Log out</button>
+      <span id="engine-status" class="engine-status">Checking engine...</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="card">
+      <label class="field-label" for="url-input">Video or playlist URL</label>
+      <div class="url-row">
+        <input id="url-input" type="url" spellcheck="false" placeholder="https://www.youtube.com/watch?v=..." autofocus />
+        <button id="paste-btn" class="btn secondary" title="Paste from clipboard">Paste</button>
+        <button id="download-btn" class="btn primary">Download</button>
+      </div>
+      <p id="url-hint" class="hint hidden"></p>
+    </section>
+
+    <section class="card">
+      <div class="grid">
+        <div class="field">
+          <label class="field-label" for="format-select">Format</label>
+          <select id="format-select">
+            <option value="mp3" selected>MP3</option>
+            <option value="m4a">M4A (AAC)</option>
+            <option value="opus">Opus</option>
+            <option value="aac">AAC</option>
+            <option value="wav">WAV (lossless)</option>
+            <option value="flac">FLAC (lossless)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="quality-select">Quality</label>
+          <select id="quality-select">
+            <option value="best" selected>Best</option>
+            <option value="320K">320 kbps</option>
+            <option value="256K">256 kbps</option>
+            <option value="192K">192 kbps</option>
+            <option value="128K">128 kbps</option>
+            <option value="worst">Lowest</option>
+          </select>
+        </div>
+        <div class="field field-folder">
+          <label class="field-label" for="folder-input">Output folder</label>
+          <div class="url-row">
+            <input id="folder-input" type="text" readonly />
+            <button id="folder-btn" class="btn secondary">Browse</button>
+          </div>
+        </div>
+      </div>
+      <p id="format-warning" class="hint hidden"></p>
+      <div class="checks">
+        <label class="check">
+          <input type="checkbox" id="opt-playlist" />
+          <span>Treat URL as playlist</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-metadata" checked />
+          <span>Embed metadata</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="opt-thumbnail" />
+          <span>Embed thumbnail</span>
+        </label>
+      </div>
+    </section>
+
+    <section id="progress-card" class="card hidden">
+      <div class="progress-head">
+        <div class="progress-info">
+          <span id="progress-title" class="progress-title">Preparing...</span>
+          <span id="progress-status" class="progress-status"></span>
+        </div>
+        <span id="progress-percent" class="progress-percent">0%</span>
+      </div>
+      <div class="progress-track"><div id="progress-bar" class="progress-bar"></div></div>
+      <div class="progress-meta">
+        <span id="progress-speed"></span>
+        <span id="progress-eta"></span>
+      </div>
+      <div class="progress-actions">
+        <button id="cancel-btn" class="btn danger">Cancel</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="history-head">
+        <h2>Downloads</h2>
+        <button id="log-toggle" class="btn link">Show log</button>
+      </div>
+      <ul id="history-list" class="history-list">
+        <li class="empty">Nothing downloaded yet.</li>
+      </ul>
+      <pre id="log-box" class="log-box hidden"></pre>
+    </section>
+  </main>
+
+  <div id="login-modal" class="modal-overlay hidden">
+    <div class="modal">
+      <h2>YouTube login required</h2>
+      <p id="login-msg" class="modal-msg"></p>
+      <div class="field">
+        <label class="field-label">Sign in with Edge (recommended)</label>
+        <button id="login-app-btn" class="btn primary full">Open Edge and sign in</button>
+        <p class="modal-note">
+          Opens your own Edge in a separate profile (your normal browser is untouched). Password and passkey both
+          work here. The window closes automatically once signed in.
+        </p>
+      </div>
+      <div class="modal-or">or use a signed-in account from another browser</div>
+      <div class="field">
+        <select id="browser-select">
+          <option value="edge" selected>Microsoft Edge</option>
+          <option value="chrome">Google Chrome</option>
+          <option value="firefox">Firefox</option>
+          <option value="brave">Brave</option>
+          <option value="opera">Opera</option>
+          <option value="vivaldi">Vivaldi</option>
+        </select>
+        <p class="modal-note">Chromium-based browsers must be fully closed and may fail with app-bound encryption (DPAPI).</p>
+      </div>
+      <div class="modal-or">or use a cookies.txt file</div>
+      <div class="url-row">
+        <input id="cookie-file-input" type="text" readonly placeholder="No cookies.txt selected" />
+        <button id="cookie-browse-btn" class="btn secondary">Browse</button>
+      </div>
+      <p id="login-hint" class="hint hidden"></p>
+      <div class="modal-actions">
+        <button id="login-cancel-btn" class="btn secondary">Cancel</button>
+        <button id="login-retry-btn" class="btn primary">Retry with login</button>
+      </div>
+    </div>
+  </div>
+
+  <footer id="statusbar" class="statusbar">Ready.</footer>
+
+  <script src="renderer.js"></script>
+</body>
+</html>

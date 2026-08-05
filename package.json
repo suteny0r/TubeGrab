@@ -1,0 +1,62 @@
+{
+  "name": "youtube-audio-downloader",
+  "productName": "TubeGrab",
+  "version": "1.0.0",
+  "description": "Download audio from any YouTube URL",
+  "author": "TubeGrab",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "check": "node --check main.js && node --check preload.js && node --check renderer.js",
+    "dist": "electron-builder --win",
+    "dist:sign": "powershell -ExecutionPolicy Bypass -File scripts/sign.ps1",
+    "make-cert": "powershell -ExecutionPolicy Bypass -File scripts/make-cert.ps1"
+  },
+  "license": "MIT",
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "dependencies": {
+    "ws": "^8.21.2"
+  },
+  "build": {
+    "appId": "com.tubegrab.app",
+    "productName": "TubeGrab",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "**/*",
+      "!resources/bin/**",
+      "!dist/**"
+    ],
+    "extraResources": [
+      {
+        "from": "resources/bin",
+        "to": "bin"
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "TubeGrab",
+      "artifactName": "TubeGrab-Setup-${version}.exe"
+    }
+  }
+}

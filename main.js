@@ -4,22 +4,31 @@ const path = require('path');
 const os = require('os');
 const fs = require('fs');
 const http = require('http');
+const https = require('https');
 const net = require('net');
 const WebSocket = require('ws');
+const { checkForUpdate: checkYtDlpRelease, pruneStaleManaged } = require('./ytdlp-updater');
 
 const RESOURCES_BIN = app.isPackaged
   ? path.join(process.resourcesPath, 'bin')
   : path.join(__dirname, 'resources', 'bin');
+
+// Updated yt-dlp builds land here; the bundled copy in RESOURCES_BIN is never
+// written to, so a reinstall always restores a known-good baseline.
+const MANAGED_BIN = () => path.join(app.getPath('userData'), 'bin');
 
 let mainWindow = null;
 let ytdlpPath = null;
 let activeJob = null;
 let pendingRetryJob = null;
 let loginWindow = null;
+let sxmLoginWindow = null;
+let pendingSxmJob = null;
 
 const LOGIN_PARTITION = 'persist:youtube-login';
+const SXM_LOGIN_PARTITION = 'persist:siriusxm-login';
 const LOGIN_UA =
-  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.117 Safari/537.36';
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36';
 const LOGIN_ACCOUNT_URL =
   'https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fwww.youtube.com&hl=en';
 const ACCOUNT_NAME_EXPR = `
@@ -66,6 +75,22 @@ const ACCOUNT_NAME_EXPR = `
 `;
 
 app.commandLine.appendSwitch('user-agent', LOGIN_UA);
+
+const SXM_URL_PATTERN = /^https:\/\/(www\.)?siriusxm\.com\/player\//i;
+const SXM_SIGNIN_URL = 'https://www.siriusxm.com/player/login';
+const SXM_AUTH_COOKIE_NAMES = ['SXMAUTHNEW', 'SXMAKTOKEN', 'SXMDATA'];
+const SXM_MEDIA_PRIORITY = [
+  { re: /\.m3u8(?:[?#]|$)/i, kind: 'hls' },
+  { re: /\.mpd(?:[?#]|$)/i, kind: 'dash' },
+  { re: /\.m4a(?:[?#]|$)/i, kind: 'file' },
+  { re: /\.mp3(?:[?#]|$)/i, kind: 'file' },
+  { re: /\.mp4(?:[?#]|$)/i, kind: 'file' }
+];
+const SXM_CAPTURE_TIMEOUT_MS = 90000;
+
+function isSiriusUrl(url) {
+  return SXM_URL_PATTERN.test(String(url || '').trim());
+}
 
 const AGE_GATE_PATTERNS = [
   /sign in to confirm your age/i,
@@ -128,6 +153,11 @@ function send(channel, payload) {
 
 function bundledYtDlp() {
   const p = path.join(RESOURCES_BIN, 'yt-dlp.exe');
+  return fs.existsSync(p) ? p : null;
+}
+
+function managedYtDlp() {
+  const p = path.join(MANAGED_BIN(), 'yt-dlp.exe');
   return fs.existsSync(p) ? p : null;
 }
 
@@ -194,6 +224,8 @@ function resolveSystemYtDlp() {
 function resolveYtDlp() {
   const cached = loadConfig().ytdlpPath;
   if (cached && fs.existsSync(cached)) return cached;
+  const managed = managedYtDlp();
+  if (managed) return managed;
   const bundled = bundledYtDlp();
   if (bundled) return bundled;
   const system = resolveSystemYtDlp();
@@ -211,6 +243,56 @@ function ytdlpEnv() {
     ...process.env,
     PATH: RESOURCES_BIN + ';' + (process.env.PATH || '')
   };
+}
+
+let ytdlpUpdateInFlight = false;
+
+// YouTube rotates its player challenge every few weeks and a stale yt-dlp
+// starts returning HTTP 403 on the media fetch, so check for a newer build.
+async function runYtDlpUpdateCheck(force) {
+  if (ytdlpUpdateInFlight) return { status: 'skipped', reason: 'already running' };
+  if (activeJob) return { status: 'skipped', reason: 'download in progress' };
+
+  const cfg = loadConfig();
+  if (cfg.ytdlpAutoUpdate === false && !force) {
+    return { status: 'skipped', reason: 'auto-update disabled' };
+  }
+  if (cfg.ytdlpPath && fs.existsSync(cfg.ytdlpPath) && !force) {
+    // The user pointed us at their own yt-dlp; leave it under their control.
+    return { status: 'skipped', reason: 'using a manually selected yt-dlp' };
+  }
+
+  ytdlpUpdateInFlight = true;
+  let result;
+  try {
+    result = await checkYtDlpRelease({
+      installDir: MANAGED_BIN(),
+      currentPath: ytdlpPath || resolveYtDlp(),
+      spawn,
+      force,
+      lastCheckedAt: cfg.ytdlpCheckedAt,
+      log: (m) => sxmDebug('[yt-dlp-update] ' + m)
+    });
+  } catch (err) {
+    result = { status: 'failed', error: err.message };
+  } finally {
+    ytdlpUpdateInFlight = false;
+  }
+
+  sxmDebug('[yt-dlp-update] ' + JSON.stringify(result));
+
+  if (result.status === 'updated') {
+    ytdlpPath = result.path;
+    saveConfig({
+      ytdlpCheckedAt: Date.now(),
+      ytdlpManagedVersion: result.version
+    });
+  } else if (result.status === 'current') {
+    saveConfig({ ytdlpCheckedAt: Date.now(), ytdlpManagedVersion: result.version });
+  }
+
+  send('ytdlp:update', result);
+  return result;
 }
 
 const VIDEO_QUALITY_SELECTORS = {
@@ -386,7 +468,8 @@ function listFormats(url, playlist) {
   });
 }
 
-function writeCookiesFile(cookies) {
+function writeCookiesFile(cookies, filePath) {
+  const dest = filePath || getCookieFilePath();
   const lines = ['# Netscape HTTP Cookie File'];
   for (const c of cookies) {
     const domain = String(c.domain || '');
@@ -414,7 +497,7 @@ function writeCookiesFile(cookies) {
         value
     );
   }
-  fs.writeFileSync(getCookieFilePath(), lines.join('\n'), 'utf8');
+  fs.writeFileSync(dest, lines.join('\n'), 'utf8');
 }
 
 const YOUTUBE_AUTH_COOKIES = ['__Secure-1PSID', '__Secure-1PAPISID', 'SID', 'SAPISID', 'LOGIN_INFO'];
@@ -423,6 +506,18 @@ function isLoggedIn(cookies) {
   return cookies.some(
     (c) =>
       /youtube\.com$/.test(c.domain || '') && YOUTUBE_AUTH_COOKIES.includes(c.name)
+  );
+}
+
+function getSxmCookieFilePath() {
+  return path.join(app.getPath('userData'), 'siriusxm-cookies.txt');
+}
+
+function hasSxmAuthCookies(cookies) {
+  return cookies.some(
+    (c) =>
+      /(^|\.)siriusxm\.com$/i.test(c.domain || '') &&
+      SXM_AUTH_COOKIE_NAMES.includes(c.name)
   );
 }
 
@@ -448,6 +543,18 @@ function cookiesFileHasYoutubeAuth(file) {
   return isLoggedIn(readCookiesFile(file));
 }
 
+function cookiesFileHasSiriusAuth(file) {
+  return readCookiesFile(file).some((c) => /(^|\.)siriusxm\.com$/i.test(c.domain || ''));
+}
+
+function currentSiriusAuth() {
+  const cfg = loadConfig();
+  const a = cfg.siriusAuth;
+  if (!(a && a.type === 'file' && a.cookieFile && fs.existsSync(a.cookieFile))) return null;
+  if (!cookiesFileHasSiriusAuth(a.cookieFile)) return null;
+  return a;
+}
+
 function retryPendingWithCookies() {
   if (!pendingRetryJob) return;
   const job = pendingRetryJob;
@@ -458,27 +565,32 @@ function retryPendingWithCookies() {
   if (!res.ok) send('download:error', { id: Date.now(), message: res.error });
 }
 
-function openLoginWindow() {
-  if (loginWindow) {
-    loginWindow.focus();
-    return;
-  }
-  const ses = session.fromPartition(LOGIN_PARTITION);
+function applyChromeHeaders(ses) {
   ses.setUserAgent(LOGIN_UA);
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
     const headers = { ...details.requestHeaders };
     headers['User-Agent'] = LOGIN_UA;
-    headers['Sec-CH-UA'] = '"Not_A Brand";v="8", "Chromium";v="130", "Google Chrome";v="130"';
+    headers['Sec-CH-UA'] = '"Not_A Brand";v="8", "Chromium";v="150", "Google Chrome";v="150"';
     headers['Sec-CH-UA-Full-Version-List'] =
-      '"Not_A Brand";v="8.0.0.0", "Chromium";v="130.0.6723.117", "Google Chrome";v="130.0.6723.117"';
+      '"Not_A Brand";v="8.0.0.0", "Chromium";v="150.0.7871.224", "Google Chrome";v="150.0.7871.224"';
     headers['Sec-CH-UA-Mobile'] = '?0';
     headers['Sec-CH-UA-Platform'] = '"Windows"';
     headers['Sec-CH-UA-Platform-Version'] = '"15.0.0"';
     headers['Sec-CH-UA-Arch'] = '"x86"';
     headers['Sec-CH-UA-Bitness'] = '"64"';
     headers['Sec-CH-UA-Model'] = '""';
+    headers['Sec-CH-UA-Full-Version'] = '"150.0.7871.224"';
     callback({ requestHeaders: headers });
   });
+}
+
+function openLoginWindow() {
+  if (loginWindow) {
+    loginWindow.focus();
+    return;
+  }
+  const ses = session.fromPartition(LOGIN_PARTITION);
+  applyChromeHeaders(ses);
 
   loginWindow = new BrowserWindow({
     width: 520,
@@ -528,6 +640,1194 @@ function openLoginWindow() {
 
   loginWindow.loadURL(LOGIN_ACCOUNT_URL);
 }
+
+const SXM_CONTINUE_JS = `
+(function () {
+  if (window.__tubegrabInjected) return;
+  window.__tubegrabInjected = true;
+  var b = document.createElement('button');
+  b.id = 'tubegrab-continue';
+  b.textContent = "\\u2713 Signed in \\u2014 continue";
+  b.style.cssText = 'position:fixed;top:12px;right:12px;z-index:2147483647;padding:10px 16px;background:#6c5ce7;color:#fff;border:none;border-radius:8px;font:600 13px system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.45)';
+  b.addEventListener('click', function () { window.__tubegrabDone = true; });
+  document.body.appendChild(b);
+})();
+`;
+
+function attachDevToolsToggle(wc) {
+  wc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const f12 = input.key === 'F12';
+    const ctrlShiftI = input.control && input.shift && (input.key === 'I' || input.key === 'i');
+    if (f12 || ctrlShiftI) {
+      wc.toggleDevTools();
+      event.preventDefault();
+    }
+  });
+}
+
+function retryPendingSxm() {
+  if (!pendingSxmJob) return;
+  const settings = pendingSxmJob;
+  pendingSxmJob = null;
+  launchSiriusDownload(settings).then((res) => {
+    if (!res.ok) send('download:error', { id: Date.now(), message: res.error });
+  });
+}
+
+async function finishSxmLogin(ses) {
+  try {
+    const cookies = await ses.cookies.get({});
+    writeCookiesFile(cookies, getSxmCookieFilePath());
+    saveConfig({ siriusAuth: { type: 'file', cookieFile: getSxmCookieFilePath() } });
+    send('sxm-auth:state', { signedIn: true });
+    send('sxm-login:success', { cookieFile: getSxmCookieFilePath() });
+    if (pendingSxmJob) {
+      retryPendingSxm();
+    } else if (sxmLoginWindow && !sxmLoginWindow.isDestroyed()) {
+      sxmLoginWindow.close();
+    }
+  } catch (e) {
+    send('sxm-login:error', { message: e.message });
+  }
+}
+
+function injectSxmButton(wc) {
+  wc.executeJavaScript(SXM_CONTINUE_JS, true).catch(() => {});
+}
+
+function openSxmLoginWindow() {
+  if (sxmLoginWindow) {
+    sxmLoginWindow.focus();
+    return;
+  }
+  const ses = session.fromPartition(SXM_LOGIN_PARTITION);
+  applyChromeHeaders(ses);
+  let success = false;
+  sxmLoginWindow = new BrowserWindow({
+    width: 520,
+    height: 800,
+    title: 'Sign in to SiriusXM',
+    autoHideMenuBar: true,
+    backgroundColor: '#17171a',
+    webPreferences: {
+      partition: SXM_LOGIN_PARTITION,
+      contextIsolation: false,
+      nodeIntegration: false,
+      sandbox: false,
+      preload: path.join(__dirname, 'sxm-stealth.js')
+    }
+  });
+
+  const timer = setInterval(async () => {
+    if (!sxmLoginWindow || success) {
+      clearInterval(timer);
+      return;
+    }
+    let url = '';
+    try {
+      url = sxmLoginWindow.webContents.getURL();
+    } catch {}
+    const isLoginPage = /(\.siriusxm\.com\/).*(\/login|\/signin|\/sign-in|\/register|\/forgot)/i.test(url);
+    if (/^https:\/\/[^/]*siriusxm\.com\//i.test(url) && !isLoginPage) {
+      success = true;
+      clearInterval(timer);
+      send('download:log', { id: Date.now(), line: '[sxm] login detected via navigation to ' + url.slice(0, 120) });
+      await finishSxmLogin(ses);
+      return;
+    }
+    try {
+      const done = await sxmLoginWindow.webContents.executeJavaScript('!!window.__tubegrabDone', true);
+      if (done) {
+        success = true;
+        clearInterval(timer);
+        await finishSxmLogin(ses);
+        return;
+      }
+    } catch {}
+    let cookies = [];
+    try {
+      cookies = await ses.cookies.get({});
+    } catch {}
+    if (hasSxmAuthCookies(cookies)) {
+      success = true;
+      clearInterval(timer);
+      await finishSxmLogin(ses);
+    }
+  }, 2000);
+
+  const wc = sxmLoginWindow.webContents;
+  attachDevToolsToggle(wc);
+  wc.on('did-finish-load', () => injectSxmButton(wc));
+  wc.on('did-navigate-in-page', () => injectSxmButton(wc));
+
+  sxmLoginWindow.on('closed', () => {
+    clearInterval(timer);
+    sxmLoginWindow = null;
+    if (!success) send('sxm-login:closed', {});
+  });
+
+  sxmLoginWindow.loadURL(SXM_SIGNIN_URL);
+}
+
+function sanitizeFilename(name) {
+  let t = String(name || '').replace(/\s*\|\s*SiriusXM\s*$/i, '');
+  t = t
+    .replace(/\s*[:;]\s*/g, ' - ')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  t = t.replace(/^[.\s]+/, '').replace(/[.\s]+$/, '');
+  if (t.length > 140) t = t.slice(0, 140).trim();
+  return t || null;
+}
+
+function buildSiriusArgs(settings, cap) {
+  const args = ['--newline', '--no-playlist', '-x'];
+
+  switch (settings.format) {
+    case 'wav':
+      args.push('--audio-format', 'wav');
+      break;
+    case 'flac':
+      args.push('--audio-format', 'flac');
+      break;
+    case 'aac':
+      args.push('--audio-format', 'aac');
+      break;
+    case 'opus':
+      args.push('--audio-format', 'opus');
+      break;
+    case 'm4a':
+      args.push('--audio-format', 'm4a');
+      if (settings.quality !== 'best') args.push('--audio-quality', AUDIO_QUALITY_MAP[settings.quality]);
+      break;
+    case 'mp3':
+    default:
+      args.push('--audio-format', 'mp3');
+      args.push('--audio-quality', AUDIO_QUALITY_MAP[settings.quality] || '0');
+      break;
+  }
+
+  if (settings.metadata) args.push('--embed-metadata');
+  if (settings.thumbnail) args.push('--embed-thumbnail');
+
+  const auth = currentSiriusAuth();
+  if (auth) args.push('--cookies', auth.cookieFile);
+  args.push('--referer', 'https://www.siriusxm.com/');
+  args.push('--user-agent', cap.ua || LOGIN_UA);
+
+  const SKIP_HEADERS = new Set([
+    'host',
+    'connection',
+    'content-length',
+    'accept-encoding',
+    'cookie',
+    'referer',
+    'user-agent'
+  ]);
+  if (cap.headers) {
+    for (const [name, value] of Object.entries(cap.headers)) {
+      if (!name || SKIP_HEADERS.has(name.toLowerCase())) continue;
+      if (name.startsWith(':')) continue;
+      args.push('--add-headers', `${name}: ${value}`);
+    }
+  }
+  args.push('--no-part', '--fragment-retries', '10', '--retry-sleep', '3');
+  args.push('--verbose');
+
+  const ffmpegDir = bundledFfmpegDir();
+  if (ffmpegDir) args.push('--ffmpeg-location', ffmpegDir);
+
+  const base = cap.title ? sanitizeFilename(cap.title) : null;
+  args.push('-o', path.join(settings.outDir, (base || '%(title)s') + '.%(ext)s'));
+  args.push(cap.mediaUrl);
+  return args;
+}
+
+const SXM_BAR_JS = `
+(function () {
+  if (document.getElementById('tubegrab-bar')) return;
+  var bar = document.createElement('div');
+  bar.id = 'tubegrab-bar';
+  bar.style.cssText = 'position:fixed;left:0;right:0;bottom:0;z-index:2147483647;display:flex;gap:8px;align-items:center;padding:8px 10px;background:#17171a;border-top:2px solid #6c5ce7;font:13px/1.4 system-ui,sans-serif;color:#eee';
+  var label = document.createElement('span');
+  label.textContent = 'TubeGrab';
+  label.style.cssText = 'font-weight:700;color:#8b7bff;white-space:nowrap';
+  var input = document.createElement('input');
+  input.id = 'tubegrab-url';
+  input.placeholder = 'Paste siriusxm.com/player/... episode URL, click Go, then press Play';
+  input.style.cssText = 'flex:1;min-width:0;padding:6px 9px;border-radius:6px;border:1px solid #3a3a40;background:#101013;color:#eee;outline:none';
+  var go = document.createElement('button');
+  go.textContent = 'Go';
+  go.style.cssText = 'padding:6px 16px;border-radius:6px;border:none;background:#6c5ce7;color:#fff;font-weight:700;cursor:pointer;white-space:nowrap';
+  var status = document.createElement('span');
+  status.style.cssText = 'color:#9a9aa2;white-space:nowrap;max-width:240px;overflow:hidden;text-overflow:ellipsis';
+  function routeTo(u) {
+    try {
+      var t = new URL(u);
+      if (!/siriusxm\\.com$/i.test(t.hostname) || t.pathname.indexOf('/player/') !== 0) {
+        status.textContent = 'Not a siriusxm player URL';
+        return;
+      }
+      var target = t.pathname + t.search;
+      status.textContent = 'Routing...';
+      try {
+        history.pushState({}, '', target);
+        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+      } catch (e) {}
+      setTimeout(function () {
+        var ok = location.pathname + location.search === target && (document.body.innerText || '').indexOf('Based on your') === -1;
+        status.textContent = ok ? 'Routed. Press Play.' : 'Did not render; use Search in the app, then Play';
+      }, 1500);
+    } catch (e) {
+      status.textContent = 'Bad URL';
+    }
+  }
+  go.addEventListener('click', function () {
+    var v = input.value.trim();
+    if (!v) return;
+    if (!/^https?:\\/\\//i.test(v)) v = 'https://' + v;
+    routeTo(v);
+  });
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') go.click();
+  });
+  bar.appendChild(label);
+  bar.appendChild(input);
+  bar.appendChild(go);
+  bar.appendChild(status);
+  document.body.appendChild(bar);
+  document.body.style.paddingBottom = '56px';
+})();
+`;
+
+async function captureSiriusMedia(job) {
+  const ses = session.fromPartition(SXM_LOGIN_PARTITION);
+  applyChromeHeaders(ses);
+  const dbgFile = path.join(app.getPath('userData'), 'sxm-capture-debug.log');
+  const dlog = (line) => {
+    try {
+      fs.appendFileSync(dbgFile, new Date().toISOString() + ' ' + line + '\n');
+    } catch {}
+  };
+  const slog = (line) => {
+    dlog(line);
+    send('download:log', { id: job.id, line: '[sxm] ' + line });
+  };
+
+  dlog('=== capture start ' + job.url + ' ===');
+  slog('debug log: ' + dbgFile);
+  slog('passive mode: navigate to the episode in this window and press Play; TubeGrab will take over automatically');
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let manifestHit = null;
+    let fileHit = null;
+    let fileGraceTimer = null;
+    let barTimer = null;
+    let barLogged = false;
+    let title = null;
+    let reqLogCount = 0;
+    let consoleLogCount = 0;
+
+    const considerUrl = (raw) => {
+      if (settled || !raw || /^data:/i.test(raw)) return;
+      for (let i = 0; i < SXM_MEDIA_PRIORITY.length; i++) {
+        const p = SXM_MEDIA_PRIORITY[i];
+        if (!p.re.test(raw)) continue;
+        slog('media candidate (' + p.kind + '): ' + raw.slice(0, 220));
+        if (p.kind === 'hls' || p.kind === 'dash') {
+          if (!manifestHit) {
+            manifestHit = raw;
+            finish({
+              ok: true,
+              mediaUrl: manifestHit,
+              referer: job.url,
+              title
+            });
+          }
+          return;
+        }
+        if (!fileHit) {
+          fileHit = raw;
+          fileGraceTimer = setTimeout(() => {
+            if (settled || manifestHit || !fileHit) return;
+            finish({
+              ok: true,
+              mediaUrl: fileHit,
+              referer: job.url,
+              title
+            });
+          }, 5000);
+        }
+        return;
+      }
+    };
+
+    const wrFilter = { urls: ['*://*/*'] };
+    const wrListener = (details) => {
+      const u = details && details.url;
+      considerUrl(u);
+      if (!settled && u) {
+        if (/siriusxm|streaming|\.m3u8|\.mpd|\.mp4|\.mp3|\.aac|manifest|hls|playback|episode/i.test(u)) {
+          reqLogCount++;
+          const line = 'req: ' + (details.method || 'GET') + ' ' + u.slice(0, 250);
+          dlog(line);
+          if (reqLogCount <= 60) slog('req: ' + (details.method || 'GET') + ' ' + u.slice(0, 200));
+        }
+      }
+      return {};
+    };
+    try {
+      ses.webRequest.onBeforeRequest(wrFilter, wrListener);
+      ses.webRequest.onCompleted(wrFilter, (details) => {
+        if (settled || !details || !details.url) return;
+        if (/siriusxm|streaming|\.m3u8|\.mpd|\.mp4|\.mp3|\.aac|manifest|hls/i.test(details.url)) {
+          dlog('status ' + details.statusCode + ' ' + details.url.slice(0, 250));
+        }
+      });
+      ses.webRequest.onErrorOccurred(wrFilter, (details) => {
+        if (settled || !details || !details.url) return;
+        if (/siriusxm|streaming|\.m3u8|\.mpd|\.mp4|\.mp3|\.aac|manifest|hls/i.test(details.url)) {
+          slog('FAILED: ' + details.url.slice(0, 200) + ' :: ' + (details.errorDescription || details.error || 'error'));
+        }
+      });
+    } catch {}
+
+    const reuseExisting = !!(sxmLoginWindow && !sxmLoginWindow.isDestroyed());
+    const win = reuseExisting
+      ? sxmLoginWindow
+      : new BrowserWindow({
+          width: 1020,
+          height: 720,
+          show: false,
+          title: 'SiriusXM player: keep this open until the download starts',
+          autoHideMenuBar: true,
+          backgroundColor: '#17171a',
+          webPreferences: {
+            partition: SXM_LOGIN_PARTITION,
+            contextIsolation: false,
+            nodeIntegration: false,
+            sandbox: false,
+            preload: path.join(__dirname, 'sxm-stealth.js')
+          }
+        });
+    job.sxmWindow = win;
+
+    const wc = win.webContents;
+
+    attachDevToolsToggle(wc);
+
+    const injectBar = () => {
+      if (settled) return;
+      wc.executeJavaScript(SXM_BAR_JS, true)
+        .then(() => {
+          if (!barLogged) {
+            barLogged = true;
+            slog('TubeGrab bar injected');
+          }
+        })
+        .catch(() => {});
+    };
+
+    if (reuseExisting) {
+      slog('reusing the sign-in window for the episode');
+      try {
+        win.setBounds({ width: 1020, height: 720 });
+        win.center();
+        win.setTitle('SiriusXM player: keep this open until the download starts');
+        win.webContents
+          .executeJavaScript('(function(){var b=document.getElementById("tubegrab-continue");if(b)b.remove();return 0;})()', true)
+          .catch(() => {});
+      } catch {}
+      injectBar();
+    }
+
+    const clearTimers = () => {
+      if (fileGraceTimer) clearTimeout(fileGraceTimer);
+      if (barTimer) clearInterval(barTimer);
+    };
+
+    const removeSessionListeners = () => {
+      try {
+        ses.webRequest.onBeforeRequest(wrFilter, null);
+        ses.webRequest.onCompleted(wrFilter, null);
+        ses.webRequest.onErrorOccurred(wrFilter, null);
+        ses.webRequest.onBeforeSendHeaders(null);
+      } catch {}
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      removeSessionListeners();
+      try {
+        if (!win.isDestroyed()) win.destroy();
+      } catch {}
+      job.sxmWindow = null;
+      resolve(result);
+    };
+
+    job.captureCancel = () => finish({ ok: false, error: 'canceled' });
+
+    win.on('closed', () => {
+      if (!settled) {
+        settled = true;
+        clearTimers();
+        removeSessionListeners();
+        job.sxmWindow = null;
+        resolve({ ok: false, error: 'The SiriusXM window was closed before the audio stream was detected.' });
+      }
+    });
+
+    wc.on('console-message', (_e, _level, message) => {
+      if (settled || consoleLogCount >= 100) return;
+      const m = String(message || '');
+      if (!m || /^DevTools/.test(m)) return;
+      consoleLogCount++;
+      slog('console: ' + m.slice(0, 300));
+    });
+
+    wc.on('did-navigate', (_e, url) => {
+      if (!settled) slog('navigate: ' + String(url || '').slice(0, 250));
+    });
+
+    wc.on('did-fail-load', (_e, code, desc, url) => {
+      if (!settled) slog('did-fail-load: ' + code + ' ' + desc + ' ' + String(url || '').slice(0, 200));
+    });
+
+    wc.on('render-process-gone', (_e, details) => {
+      if (!settled) slog('render-process-gone: ' + JSON.stringify(details));
+    });
+
+    wc.on('page-title-updated', (_e, t) => {
+      if (!settled && t) {
+        title = String(t);
+        slog('title: ' + title);
+      }
+    });
+
+    wc.on('did-finish-load', () => {
+      if (settled) return;
+      slog('page loaded: ' + String(wc.getURL() || '').slice(0, 250));
+      injectBar();
+    });
+
+    setTimeout(() => {
+      if (settled || manifestHit) return;
+      slog(
+        'no stream yet after 90s. If this page did not load: close it, click "Sign in to SiriusXM", sign in, then paste the URL and Download again. Otherwise: navigate to the episode (bar Go or app Search) and press Play.'
+      );
+      send('sxm:status', { stage: 'waiting' });
+    }, SXM_CAPTURE_TIMEOUT_MS);
+
+    setTimeout(() => {
+      finish({
+        ok: false,
+        error:
+          'Gave up after 10 minutes with no audio stream detected. Full details were saved to ' + dbgFile + ' - share that file if you ask for more help.'
+      });
+    }, 600000);
+
+    win.show();
+    if (!reuseExisting) {
+      wc.loadURL(String(job.url));
+    }
+  });
+}
+
+let sxmEdge = { child: null, cdp: null };
+
+function closeSxmEdge() {
+  const e = sxmEdge;
+  sxmEdge = { child: null, cdp: null };
+  if (e.cdp) {
+    try {
+      e.cdp.close();
+    } catch {}
+  }
+  if (e.child) killProcessTree(e.child);
+}
+
+function sxmDebug(line) {
+  try {
+    fs.appendFileSync(
+      path.join(app.getPath('userData'), 'sxm-capture-debug.log'),
+      new Date().toISOString() + ' ' + line + '\n'
+    );
+  } catch {}
+}
+
+function headerSummary(hdrs) {
+  if (!hdrs) return 'none';
+  return Object.entries(hdrs)
+    .map(([k, v]) => {
+      const s = String(v);
+      return k + '=' + (s.length > 40 ? s.slice(0, 40) + '...(' + s.length + 'ch)' : s);
+    })
+    .join(' | ');
+}
+
+async function captureSiriusViaBrowser(job, browser) {
+  const dbgFile = path.join(app.getPath('userData'), 'sxm-capture-debug.log');
+  const slog = (line) => {
+    sxmDebug(line);
+    send('download:log', { id: job.id, line: '[sxm] ' + line });
+  };
+
+  return new Promise(async (resolve) => {
+    let settled = false;
+    let manifestHit = null;
+    let fileHit = null;
+    let fileGraceTimer = null;
+    let title = null;
+    let ua = null;
+    let cookiesSaved = false;
+    let poll = null;
+    let timeout = null;
+    let reqCount = 0;
+
+    sxmDebug('=== browser capture start ' + job.url + ' via ' + browser.name + ' ===');
+    slog('opening ' + browser.name + ' (separate profile). Sign in if asked, open the episode, press Play.');
+
+    const port = await getFreePort();
+    const profile = path.join(app.getPath('userData'), 'sxm-browser-profile');
+    const spawnArgs = [
+      `--remote-debugging-port=${port}`,
+      `--user-data-dir=${profile}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--start-maximized',
+      String(job.url)
+    ];
+    sxmDebug('spawn: ' + browser.exe + ' ' + spawnArgs.join(' '));
+    const child = spawn(browser.exe, spawnArgs, { windowsHide: false, stdio: 'ignore' });
+    sxmEdge = { child, cdp: null };
+    job.sxmEdge = sxmEdge;
+
+    let hitHeaders = null;
+    let keyHeaders = null;
+    let keyReqId = null;
+    let keyResponseBody = null;
+    let seekedToZero = false;
+    const lookAroundReqIds = [];
+    const lookAroundBodies = [];
+    const attachTime = Date.now();
+    let manifestReqId = null;
+    let manifestUrl = null;
+    let manifestBody = null;
+    let segSamples = [];
+    let variantBody = null;
+    let handoffStarted = false;
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const race = (p, ms) => Promise.race([p, new Promise((r2) => setTimeout(() => r2(null), ms))]);
+
+    function cleanupBrowser() {
+      try {
+        if (sxmEdge.cdp) sxmEdge.cdp.close();
+      } catch {}
+      killProcessTree(child);
+      sxmEdge = { child: null, cdp: null };
+      job.sxmEdge = null;
+    }
+
+    function finish(result) {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      if (poll) clearInterval(poll);
+      if (fileGraceTimer) clearTimeout(fileGraceTimer);
+      sxmDebug('capture finish: ok=' + (result && result.ok) + (result && result.error ? ' error=' + result.error : ''));
+      if (result && result.ok) {
+        try {
+          if (sxmEdge.cdp) sxmEdge.cdp.close();
+        } catch {}
+        sxmEdge = { child: null, cdp: null };
+        job.sxmEdge = null;
+        resolve(result);
+        return;
+      }
+      cleanupBrowser();
+      resolve(result);
+    }
+
+    async function saveCookies() {
+      try {
+        const res = await cdp.send('Network.getAllCookies');
+        const all = (res && res.cookies ? res.cookies : []).map(normalizeCdpCookie);
+        const sxmCount = all.filter((c) => /(^|\.)siriusxm\.com$/i.test(c.domain || '')).length;
+        if (sxmCount > 0) {
+          writeCookiesFile(all, getSxmCookieFilePath());
+          saveConfig({ siriusAuth: { type: 'file', cookieFile: getSxmCookieFilePath() } });
+          send('sxm-auth:state', { signedIn: true });
+          if (!cookiesSaved) {
+            cookiesSaved = true;
+            slog('session cookies saved (' + sxmCount + ' siriusxm cookies)');
+          }
+          return true;
+        }
+        slog('no siriusxm cookies present yet');
+      } catch (e) {
+        slog('cookie fetch failed: ' + e.message);
+      }
+      return false;
+    }
+
+    async function pollOnce() {
+      if (settled) return;
+      await saveCookies();
+      if (!ua) {
+        try {
+          const r = await cdp.send('Runtime.evaluate', { expression: 'navigator.userAgent', returnByValue: true });
+          if (r && r.result && r.result.value) ua = String(r.result.value);
+        } catch {}
+      }
+      if (!title) {
+        try {
+          const r = await cdp.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
+          if (r && r.result && r.result.value) {
+            title = String(r.result.value);
+            slog('title: ' + title);
+          }
+        } catch {}
+      }
+      if (!seekedToZero && Date.now() - attachTime < 30000) {
+        try {
+          const r = await cdp.send('Runtime.evaluate', {
+            expression:
+              '(function(){var n=0;document.querySelectorAll("video,audio").forEach(function(m){try{if(m.currentTime>1){m.currentTime=0;n++;}}catch(e){}});return n;})()',
+            returnByValue: true
+          });
+          const n = r && r.result && r.result.value;
+          if (n > 0) {
+            seekedToZero = true;
+            slog('seeked player back to the beginning');
+          }
+        } catch {}
+      }
+    }
+
+    async function completeHandoff(reqId) {
+      if (handoffStarted || settled) return;
+      handoffStarted = true;
+      if (reqId && !manifestReqId) manifestReqId = reqId;
+      slog('finalizing handoff (hls)...');
+      if (hitHeaders && !Object.keys(hitHeaders).some((k) => k.toLowerCase() === 'authorization')) {
+        sxmDebug('note: stream request has no Authorization header (signed-URL auth expected)');
+      }
+      for (let i = 0; i < 12 && manifestBody === null && !settled; i++) await sleep(500);
+      for (let i = 0; i < 16 && lookAroundBodies.length === 0 && !settled; i++) await sleep(500);
+      if (manifestBody !== null) {
+        sxmDebug('manifest head: ' + String(manifestBody).slice(0, 900).replace(/\n/g, ' | '));
+      } else {
+        sxmDebug('manifest body unavailable');
+      }
+      for (let i = 0; i < 30 && segSamples.length === 0 && !settled; i++) await sleep(500);
+      for (const s of segSamples) {
+        sxmDebug('follow-up request: ' + s.url.slice(0, 700) + ' :: ' + headerSummary(s.headers));
+      }
+      if (segSamples.length === 0) {
+        slog('no separate segment request observed; using manifest request headers');
+      }
+      if (segSamples.length && /\.m3u8/i.test(segSamples[0].url)) {
+        for (let i = 0; i < 10 && variantBody === null && !settled; i++) await sleep(500);
+        if (variantBody !== null) {
+          sxmDebug('variant head: ' + String(variantBody).slice(0, 900).replace(/\n/g, ' | '));
+        } else {
+          sxmDebug('variant body unavailable');
+        }
+      }
+      try {
+        const r = await race(
+          cdp.send('Runtime.evaluate', {
+            expression:
+              '(function(){var n=0;document.querySelectorAll("video,audio").forEach(function(m){if(!m.paused){m.pause();n++;}});return n;})()',
+            returnByValue: true
+          }),
+          2500
+        );
+        sxmDebug('top-document media elements paused: ' + (r && r.result && r.result.value));
+      } catch (e) {
+        sxmDebug('pause attempt failed: ' + e.message);
+      }
+      if (!title) {
+        try {
+          const r = await race(
+            cdp.send('Runtime.evaluate', { expression: 'document.title', returnByValue: true }),
+            3000
+          );
+          if (r && r.result && r.result.value) {
+            title = String(r.result.value);
+            slog('title (late fetch): ' + title);
+          }
+        } catch {}
+      }
+      const SKIP_FOR_KEY = new Set([
+        'host',
+        'connection',
+        'content-length',
+        'accept-encoding',
+        'cookie',
+        'referer',
+        'user-agent'
+      ]);
+      const headers = Object.assign(
+        {},
+        (segSamples.length && segSamples[0].headers) || hitHeaders || {},
+        keyHeaders
+          ? Object.fromEntries(
+              Object.entries(keyHeaders).filter(([k]) => !SKIP_FOR_KEY.has(k.toLowerCase()))
+            )
+          : {}
+      );
+      sxmDebug('forwarded headers: ' + headerSummary(headers));
+      let keyUrl = null;
+      const keyMatch = variantBody !== null ? String(variantBody).match(/#EXT-X-KEY:[^\r\n]*URI="([^"]+)"/) : null;
+      if (keyMatch) {
+        keyUrl = keyMatch[1];
+        sxmDebug('key endpoint: ' + keyUrl);
+      }
+      slog(
+        'handing off to yt-dlp: ua=' +
+          (ua || 'TubeGrab default') +
+          ' headers=' +
+          (segSamples.length ? 'segment' : 'manifest') +
+          (keyHeaders ? ' + key request headers' : ' (NO key authorization captured)')
+      );
+      finish({
+        ok: true,
+        mediaUrl: manifestUrl,
+        referer: job.url,
+        title,
+        ua: ua || LOGIN_UA,
+        headers,
+        variantUrl: segSamples.length ? segSamples[0].url : null,
+        variantBody: variantBody !== null ? String(variantBody) : null,
+        keyUrl,
+        keyHeaders: headers,
+        lookAroundBodies: lookAroundBodies.slice()
+      });
+    }
+
+    job.captureCancel = () => finish({ ok: false, error: 'canceled' });
+
+    child.on('error', (err) => {
+      finish({ ok: false, error: 'Could not start ' + browser.name + ': ' + err.message });
+    });
+    child.on('exit', (code) => {
+      sxmDebug('browser launcher process exited code=' + code);
+      setTimeout(() => {
+        if (!settled && !sxmEdge.cdp) {
+          finish({
+            ok: false,
+            error:
+              'The ' +
+              browser.name +
+              ' window was closed before playback started. Sign in, open the episode, press Play, then keep it open until the download begins.'
+          });
+        }
+      }, 3000);
+    });
+
+    let page = null;
+    for (let i = 0; i < 60 && !settled; i++) {
+      await new Promise((r) => setTimeout(r, 300));
+      const list = await getJson(`http://127.0.0.1:${port}/json/list`);
+      if (list) {
+        page = list.find((t) => t.type === 'page' && t.webSocketDebuggerUrl);
+        if (page) break;
+      }
+    }
+    if (settled) return;
+    if (!page) {
+      return finish({ ok: false, error: 'Could not attach to the ' + browser.name + ' window.' });
+    }
+    sxmDebug('attached to page target: ' + String(page.url || '').slice(0, 120));
+
+    const cdp = new CdpClient();
+    sxmEdge.cdp = cdp;
+    try {
+      await cdp.connect(page.webSocketDebuggerUrl);
+      await cdp.send('Network.enable');
+    } catch (e) {
+      return finish({ ok: false, error: 'Could not attach to the browser: ' + e.message });
+    }
+    slog('attached to ' + browser.name + ' via debug protocol');
+
+    const considerUrl = (raw, hdrs, reqId) => {
+      if (settled || !raw || /^data:/i.test(raw)) return;
+      if (reqCount < 400) {
+        reqCount++;
+        sxmDebug('req: ' + raw.slice(0, 250));
+      }
+      for (let i = 0; i < SXM_MEDIA_PRIORITY.length; i++) {
+        const p = SXM_MEDIA_PRIORITY[i];
+        if (!p.re.test(raw)) continue;
+        slog('media candidate (' + p.kind + '): ' + raw.slice(0, 220));
+        sxmDebug('media headers: ' + headerSummary(hdrs));
+        if (p.kind === 'hls' || p.kind === 'dash') {
+          if (!manifestHit) {
+            manifestHit = raw;
+            manifestUrl = raw;
+            hitHeaders = hdrs || null;
+            completeHandoff(reqId);
+          }
+          return;
+        }
+        if (!fileHit) {
+          fileHit = raw;
+          hitHeaders = hdrs || null;
+          fileGraceTimer = setTimeout(() => {
+            if (settled || manifestHit || !fileHit) return;
+            manifestUrl = fileHit;
+            completeHandoff(reqId);
+          }, 5000);
+        }
+        return;
+      }
+    };
+
+    cdp.onEvent = (method, params) => {
+      if (method === 'Network.loadingFinished') {
+        const rid = params && params.requestId;
+        const decodeBody = (r) => {
+          if (!r || typeof r.body !== 'string') return '';
+          return r.base64Encoded ? Buffer.from(r.body, 'base64').toString('utf8') : r.body;
+        };
+        if (rid && manifestReqId && rid === manifestReqId && manifestBody === null) {
+          cdp
+            .send('Network.getResponseBody', { requestId: rid })
+            .then((r) => {
+              manifestBody = decodeBody(r);
+            })
+            .catch(() => {
+              manifestBody = '';
+            });
+        }
+        if (rid && segSamples.length && rid === segSamples[0].requestId && variantBody === null) {
+          cdp
+            .send('Network.getResponseBody', { requestId: rid })
+            .then((r) => {
+              variantBody = decodeBody(r);
+            })
+            .catch(() => {
+              variantBody = '';
+            });
+        }
+        if (rid && keyReqId && rid === keyReqId && keyResponseBody === null) {
+          cdp
+            .send('Network.getResponseBody', { requestId: rid })
+            .then((r) => {
+              keyResponseBody = (r && r.body) || '';
+              sxmDebug(
+                'key response (player copy, b64 head): ' + String(keyResponseBody).slice(0, 60)
+              );
+            })
+            .catch((e) => {
+              keyResponseBody = '';
+              sxmDebug('key response unavailable: ' + e.message);
+            });
+        }
+        const laEntry = lookAroundReqIds.find((l) => l.id === rid && !l.done);
+        if (laEntry) {
+          laEntry.done = true;
+          cdp
+            .send('Network.getResponseBody', { requestId: rid })
+            .then((r) => {
+              const body = decodeBody(r);
+              lookAroundBodies.push({ name: laEntry.name, body });
+              sxmDebug(
+                'lookAround body captured (' + laEntry.name + ', ' + body.length + ' chars)'
+              );
+            })
+            .catch((e) => {
+              sxmDebug('lookAround body fetch failed: ' + e.message);
+            });
+        }
+        return;
+      }
+      if (method !== 'Network.requestWillBeSent') return;
+      const req = params && params.request;
+      const url = req && req.url;
+      const requestId = params && params.requestId;
+      try {
+        if (url && /lookAround/i.test(url) && lookAroundReqIds.length < 3) {
+          if (!lookAroundReqIds.some((l) => l.id === requestId)) {
+            const entry = {
+              id: requestId,
+              name: /Episodes/i.test(url) ? 'lookAroundEpisodes' : 'lookAround',
+              done: false
+            };
+            lookAroundReqIds.push(entry);
+            sxmDebug('lookAround request registered: ' + entry.name);
+          }
+        }
+        if (url && manifestUrl && url === manifestUrl && !manifestReqId) {
+          manifestReqId = requestId;
+        }
+        if (url && /\/playback\/key\//i.test(url) && !keyHeaders) {
+          keyHeaders = req.headers;
+          keyReqId = requestId;
+          const auth = req.headers && (req.headers.Authorization || req.headers.authorization);
+          sxmDebug(
+            'key request captured; authorization present: ' +
+              (auth ? 'yes (' + String(auth).slice(0, 24) + '...)' : 'NO')
+          );
+          sxmDebug('key request headers: ' + headerSummary(req.headers));
+        }
+        if (
+          url &&
+          manifestUrl &&
+          url !== manifestUrl &&
+          segSamples.length < 3 &&
+          /streaming\.siriusxm\.com/i.test(url) &&
+          !/lookaround|imgsrv|datadog|evergage|litix|branch|adswizz|cookielaw/i.test(url)
+        ) {
+          segSamples.push({ url, headers: req.headers, requestId });
+          sxmDebug('follow-up request ' + segSamples.length + ': ' + url.slice(0, 700));
+        }
+      } catch {}
+      try {
+        considerUrl(url, req && req.headers, requestId);
+      } catch (e) {
+        slog(
+          'considerUrl error: ' +
+            (e && e.stack ? e.stack.split('\n').slice(0, 3).join(' | ') : String(e))
+        );
+      }
+    };
+
+    poll = setInterval(async () => {
+      if (settled) return;
+      if (manifestHit) {
+        completeHandoff();
+        return;
+      }
+      await pollOnce();
+    }, 2000);
+    pollOnce();
+
+    timeout = setTimeout(() => {
+      finish({
+        ok: false,
+        error:
+          'No audio stream was detected. In the ' +
+          browser.name +
+          ' window: sign in, open the episode, press Play, and leave it open until the download starts. Details: ' +
+          dbgFile
+      });
+    }, 600000);
+  });
+}
+
+async function launchSiriusDownload(settings) {
+  const url = String(settings.url || '').trim();
+  const outDir = String(settings.outDir || '').trim();
+  if (!outDir) return { ok: false, error: 'Output folder is not set. Choose a folder first.' };
+  if (!ensureDir(outDir)) return { ok: false, error: 'Could not create the output folder: ' + outDir };
+
+  const ytdlp = resolveYtDlp();
+  if (!ytdlp) {
+    send('ytdlp:missing');
+    return { ok: false, error: 'yt-dlp could not be found. Choose its location manually.' };
+  }
+  if (!fs.existsSync(ytdlp)) return { ok: false, error: 'yt-dlp path no longer exists.' };
+  ytdlpPath = ytdlp;
+
+  const job = {
+    id: Date.now(),
+    child: null,
+    url,
+    outDir,
+    format: settings.format || 'mp3',
+    canceled: false,
+    lastError: null,
+    finalFile: null,
+    title: null,
+    settings,
+    sirius: true,
+    usedCookies: true,
+    ageGateTriggered: false,
+    sxmWindow: null,
+    sxmEdge: null,
+    captureCancel: null
+  };
+  activeJob = job;
+
+  send('sxm:status', { stage: 'capturing' });
+
+  let cap;
+  const browser = findBrowser();
+  if (browser) {
+    cap = await captureSiriusViaBrowser(job, browser);
+  } else {
+    if (!currentSiriusAuth()) {
+      if (activeJob === job) activeJob = null;
+      pendingSxmJob = settings;
+      send('download:sxm-login-required', { url });
+      openSxmLoginWindow();
+      return { ok: true, pendingLogin: true };
+    }
+    cap = await captureSiriusMedia(job);
+  }
+
+  if (job.canceled) {
+    if (activeJob === job) activeJob = null;
+    send('download:canceled', { id: job.id });
+    return { ok: true };
+  }
+
+  if (!cap.ok) {
+    if (activeJob === job) activeJob = null;
+    send('download:error', { id: job.id, message: cap.error });
+    return { ok: true };
+  }
+
+  job.title = cap.title || null;
+
+  let mediaUrl = cap.mediaUrl;
+  let keyServer = null;
+  if (cap.variantBody && cap.keyUrl && cap.variantUrl) {
+    const keyPort = await getFreePort();
+    const keyEndpoint = `http://127.0.0.1:${keyPort}/key`;
+    let variantText = String(cap.variantBody).replace(
+      /(#EXT-X-KEY:[^\r\n]*URI=")[^"]*(")/g,
+      '$1' + keyEndpoint + '$2'
+    );
+    variantText = variantText
+      .split(/\r?\n/)
+      .map((line) => {
+        const t = line.trim();
+        if (!t || t.startsWith('#')) return line;
+        try {
+          return new URL(t, cap.variantUrl).href;
+        } catch {
+          return line;
+        }
+      })
+      .join('\n');
+    sxmDebug('rewritten playlist prepared (key proxied through ' + keyEndpoint + ')');
+    keyServer = http.createServer((req, res) => {
+      const path = (req.url || '').split('?')[0];
+      if (path === '/key') {
+        const h = {};
+        for (const [k, v] of Object.entries(cap.keyHeaders || {})) {
+          const lk = k.toLowerCase();
+          if (['host', 'connection', 'content-length', 'accept-encoding', 'cookie'].includes(lk)) continue;
+          h[k] = v;
+        }
+        sxmDebug('key proxy: fetching real key');
+        const preq = https.get(cap.keyUrl, { headers: h }, (pres) => {
+          const chunks = [];
+          pres.on('data', (c) => chunks.push(c));
+          pres.on('end', () => {
+            const buf = Buffer.concat(chunks);
+            try {
+              const j = JSON.parse(buf.toString('utf8'));
+              if (j && j.key) {
+                const raw = Buffer.from(j.key, 'base64');
+                sxmDebug('key proxy: decoded ' + raw.length + '-byte key, serving raw');
+                res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+                return res.end(raw);
+              }
+            } catch {}
+            sxmDebug('key proxy: non-JSON response (' + buf.length + ' bytes), passing through');
+            res.writeHead(pres.statusCode || 200, { 'Content-Type': 'application/octet-stream' });
+            res.end(buf);
+          });
+        });
+        preq.on('error', (e) => {
+          sxmDebug('key proxy fetch error: ' + e.message);
+          try {
+            res.writeHead(502);
+            res.end();
+          } catch {}
+        });
+      } else if (path === '/variant.m3u8') {
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
+        res.end(variantText);
+      } else {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    await new Promise((r) => keyServer.listen(keyPort, '127.0.0.1', r));
+    job.keyServer = keyServer;
+    mediaUrl = `http://127.0.0.1:${keyPort}/variant.m3u8`;
+    sxmDebug('local playlist server listening on ' + keyPort);
+  } else if (cap.variantBody !== null) {
+    sxmDebug('variant/key data incomplete; handing the raw manifest to yt-dlp');
+  }
+
+  const ytDlpArgs = buildSiriusArgs(settings, cap);
+  ytDlpArgs[ytDlpArgs.length - 1] = mediaUrl;
+  sxmDebug('yt-dlp command: "' + ytdlp + '" ' + ytDlpArgs.map((a) => (/[\s"]/.test(a) ? JSON.stringify(a) : a)).join(' '));
+
+  try {
+    const outBase = path.join(
+      settings.outDir,
+      sanitizeFilename(cap.title) || 'sxm-episode'
+    );
+    if (cap.variantBody) {
+      let seq = 0;
+      let t = 0;
+      let pdt = null;
+      let dur = null;
+      const rows = ['seq\tstart_sec\tpdt\tduration\tfragment'];
+      for (const raw of cap.variantBody.split(/\r?\n/)) {
+        const line = raw.trim();
+        if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+          pdt = line.slice('#EXT-X-PROGRAM-DATE-TIME:'.length).trim();
+        } else if (line.startsWith('#EXTINF:')) {
+          dur = parseFloat(line.slice('#EXTINF:'.length));
+        } else if (line && !line.startsWith('#')) {
+          rows.push([seq, t.toFixed(3), pdt || '', isNaN(dur) ? '' : String(dur), line].join('\t'));
+          t += isNaN(dur) ? 0 : dur;
+          seq++;
+          pdt = null;
+          dur = null;
+        }
+      }
+      fs.writeFileSync(outBase + '.fragments.tsv', rows.join('\n'), 'utf8');
+      sxmDebug('fragment index written: ' + outBase + '.fragments.tsv (' + seq + ' fragments)');
+    }
+    if (cap.lookAroundBodies && cap.lookAroundBodies.length) {
+      const payload = cap.lookAroundBodies.map((l) => {
+        let parsed = l.body;
+        try {
+          parsed = JSON.parse(l.body);
+        } catch {}
+        return { name: l.name, data: parsed };
+      });
+      fs.writeFileSync(
+        outBase + '.lookaround.json',
+        JSON.stringify(payload, null, 2),
+        'utf8'
+      );
+      sxmDebug('lookaround metadata written: ' + outBase + '.lookaround.json');
+    } else {
+      sxmDebug('no lookAround metadata captured');
+    }
+  } catch (e) {
+    sxmDebug('sidecar write failed: ' + e.message);
+  }
+
+  let child;
+  try {
+    child = spawn(ytdlp, ytDlpArgs, { windowsHide: true, env: ytdlpEnv() });
+  } catch (err) {
+    if (activeJob === job) activeJob = null;
+    const message = 'Failed to launch yt-dlp: ' + err.message;
+    send('download:error', { id: job.id, message });
+    return { ok: false, error: message };
+  }
+  job.child = child;
+  monitorYtDlpChild(child, job);
+  return { ok: true, id: job.id };
+}
+
 
 const BROWSER_PATHS = [
   {
@@ -591,6 +1891,7 @@ class CdpClient {
   constructor() {
     this.id = 0;
     this.pending = new Map();
+    this.onEvent = null;
     this.ws = null;
   }
   connect(wsUrl) {
@@ -610,6 +1911,10 @@ class CdpClient {
           this.pending.delete(msg.id);
           if (msg.error) p.reject(new Error(msg.error.message));
           else p.resolve(msg.result);
+        } else if (!msg.id && this.onEvent) {
+          try {
+            this.onEvent(msg.method, msg.params);
+          } catch {}
         }
       });
     });
@@ -782,11 +2087,15 @@ async function probeLogin() {
     signedIn: !!(file && fs.existsSync(file) && cookiesFileHasYoutubeAuth(file)),
     channelName: cfg.auth ? cfg.auth.channelName || null : null
   });
+  const sxm = cfg.siriusAuth && cfg.siriusAuth.type === 'file' ? cfg.siriusAuth.cookieFile : null;
+  send('sxm-auth:state', {
+    signedIn: !!(sxm && fs.existsSync(sxm) && cookiesFileHasSiriusAuth(sxm))
+  });
 }
 
 function parseProgress(line) {
   const out = {};
-  const pct = line.match(/([\d.]+)%\s+of\s+(~?[\d.]+\w*)/);
+  const pct = line.match(/([\d.]+)%\s+of\s+~?\s*([\d.]+\w*)/);
   if (pct) {
     out.percent = Math.min(parseFloat(pct[1]), 100);
     out.total = pct[2].replace('~', '');
@@ -870,6 +2179,13 @@ function finishJob(job) {
 }
 
 function handleExit(job, code) {
+  sxmDebug('[yt-dlp] exited code=' + code + (job.lastError ? ' lastError=' + job.lastError : ''));
+  if (job.keyServer) {
+    try {
+      job.keyServer.close();
+    } catch {}
+    job.keyServer = null;
+  }
   if (activeJob === job) activeJob = null;
   if (!job) return;
   if (job.ageGateTriggered) return;
@@ -886,7 +2202,7 @@ function handleExit(job, code) {
   } else {
     const msg = job.lastError || `yt-dlp exited with code ${code}`;
     send('download:error', { id: job.id, message: msg });
-    if (FORMAT_ERROR_PATTERN.test(msg)) {
+    if (!job.sirius && FORMAT_ERROR_PATTERN.test(msg)) {
       listFormats(job.url, !!job.settings.playlist).then((res) => {
         if (res.ok) {
           send('download:formats', {
@@ -928,7 +2244,8 @@ ipcMain.handle('app:get-state', () => {
     metadata: cfg.metadata !== false,
     thumbnail: !!cfg.thumbnail,
     history: pruneHistory(cfg),
-    active: !!activeJob
+    active: !!activeJob,
+    sxmSignedIn: !!currentSiriusAuth()
   };
 });
 
@@ -978,6 +2295,8 @@ ipcMain.handle('ytdlp:pick', async () => {
   return p;
 });
 
+ipcMain.handle('ytdlp:check-update', async () => runYtDlpUpdateCheck(true));
+
 function ensureDir(dir) {
   if (!dir) return false;
   try {
@@ -1005,16 +2324,9 @@ function launchDownload(settings, auth) {
 
   const args = [...buildArgs(settings), ...buildAuthArgs(auth)];
 
-  let child;
-  try {
-    child = spawn(ytdlp, args, { windowsHide: true, env: ytdlpEnv() });
-  } catch (err) {
-    return { ok: false, error: 'Failed to launch yt-dlp: ' + err.message };
-  }
-
   const job = {
     id: Date.now(),
-    child,
+    child: null,
     url,
     outDir,
     format: settings.format || 'mp3',
@@ -1024,10 +2336,27 @@ function launchDownload(settings, auth) {
     title: null,
     settings,
     usedCookies: !!auth,
-    ageGateTriggered: false
+    ageGateTriggered: false,
+    sirius: false,
+    sxmWindow: null,
+    captureCancel: null
   };
   activeJob = job;
 
+  let child;
+  try {
+    child = spawn(ytdlp, args, { windowsHide: true, env: ytdlpEnv() });
+  } catch (err) {
+    if (activeJob === job) activeJob = null;
+    return { ok: false, error: 'Failed to launch yt-dlp: ' + err.message };
+  }
+  monitorYtDlpChild(child, job);
+
+  return { ok: true, id: job.id };
+}
+
+function monitorYtDlpChild(child, job) {
+  job.child = child;
   let buffer = '';
   let lastProgress = 0;
 
@@ -1038,6 +2367,7 @@ function launchDownload(settings, auth) {
       const line = buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
       if (!line) continue;
+      sxmDebug('[yt-dlp] ' + line);
       send('download:log', { id: job.id, line });
 
       let title = line.match(/^\[youtube\]\s+[\w-]{11}:\s+(.+)$/);
@@ -1075,12 +2405,13 @@ function launchDownload(settings, auth) {
 
   child.stderr.on('data', (chunk) => {
     const text = chunk.toString('utf8');
+    sxmDebug('[yt-dlp:err] ' + text.trim());
     send('download:log', { id: job.id, line: text.trim() });
     const m = text.match(/^ERROR:\s*(.+)$/m);
     if (m) {
       const msg = m[1].trim();
       job.lastError = msg;
-      if (isAgeGate(msg) && !job.ageGateTriggered) {
+      if (!job.sirius && isAgeGate(msg) && !job.ageGateTriggered) {
         job.ageGateTriggered = true;
         job.canceled = true;
         activeJob = null;
@@ -1112,12 +2443,18 @@ function launchDownload(settings, auth) {
   });
 
   child.on('exit', (code) => handleExit(job, code));
-
-  return { ok: true, id: job.id };
 }
 
 ipcMain.handle('download:start', async (event, settings) => {
   if (activeJob) return { ok: false, error: 'A download is already in progress.' };
+  if (isSiriusUrl(settings.url)) {
+    saveConfig({
+      format: settings.format || 'mp3',
+      quality: settings.quality || 'best',
+      outDir: settings.outDir || ''
+    });
+    return launchSiriusDownload(settings);
+  }
   saveConfig({
     type: settings.type || 'audio',
     format: settings.format || 'mp3',
@@ -1180,9 +2517,65 @@ ipcMain.handle('download:retry', async (event, auth) => {
 });
 
 ipcMain.handle('download:cancel', async () => {
+  closeSxmEdge();
+  if (pendingSxmJob) {
+    pendingSxmJob = null;
+    if (sxmLoginWindow && !sxmLoginWindow.isDestroyed()) sxmLoginWindow.close();
+  }
   if (!activeJob) return { ok: false };
   activeJob.canceled = true;
-  await killProcessTree(activeJob.child);
+  if (activeJob.captureCancel) activeJob.captureCancel();
+  if (activeJob.sxmWindow && !activeJob.sxmWindow.isDestroyed()) activeJob.sxmWindow.destroy();
+  if (activeJob.child) await killProcessTree(activeJob.child);
+  return { ok: true };
+});
+
+async function openSxmBrowserStandalone() {
+  const found = findBrowser();
+  if (!found) {
+    openSxmLoginWindow();
+    return;
+  }
+  const profile = path.join(app.getPath('userData'), 'sxm-browser-profile');
+  spawn(
+    found.exe,
+    ['--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check', SXM_SIGNIN_URL],
+    { windowsHide: false, stdio: 'ignore' }
+  );
+}
+
+ipcMain.handle('sxm:login-open', async () => {
+  openSxmBrowserStandalone();
+  return { ok: true };
+});
+
+ipcMain.handle('sxm:auth-get', async () => {
+  const cfg = loadConfig();
+  const a = cfg.siriusAuth;
+  const file = a && a.type === 'file' ? a.cookieFile : null;
+  return { signedIn: !!(file && fs.existsSync(file) && cookiesFileHasSiriusAuth(file)) };
+});
+
+ipcMain.handle('sxm:auth-clear', async () => {
+  closeSxmEdge();
+  if (sxmLoginWindow && !sxmLoginWindow.isDestroyed()) sxmLoginWindow.close();
+  if (pendingSxmJob) pendingSxmJob = null;
+  try {
+    fs.rmSync(getSxmCookieFilePath(), { force: true });
+  } catch {}
+  try {
+    fs.rmSync(path.join(app.getPath('userData'), 'sxm-browser-profile'), {
+      recursive: true,
+      force: true
+    });
+  } catch {}
+  try {
+    await session.fromPartition(SXM_LOGIN_PARTITION).clearStorageData();
+  } catch {}
+  const cfg = loadConfig();
+  delete cfg.siriusAuth;
+  saveConfig(cfg);
+  send('sxm-auth:state', { signedIn: false });
   return { ok: true };
 });
 
@@ -1198,6 +2591,19 @@ app.whenReady().then(() => {
   ytdlpPath = resolveYtDlp();
   createWindow();
   probeLogin();
+  // Fire and forget: never block the window on a network round trip.
+  setTimeout(async () => {
+    try {
+      const pruned = await pruneStaleManaged({
+        managedPath: path.join(MANAGED_BIN(), 'yt-dlp.exe'),
+        bundledPath: bundledYtDlp(),
+        spawn,
+        log: (m) => sxmDebug('[yt-dlp-update] ' + m)
+      });
+      if (pruned) ytdlpPath = resolveYtDlp();
+    } catch {}
+    runYtDlpUpdateCheck(false).catch(() => {});
+  }, 2000);
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });

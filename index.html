@@ -15,7 +15,7 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1>TubeGrab <span class="brand-by">by <a href="https://github.com/suteny0r" target="_blank" rel="noopener">suteny0r</a></span></h1>
-        <p>YouTube audio &amp; video downloader</p>
+        <p>YouTube &amp; SiriusXM audio &amp; video downloader</p>
       </div>
     </div>
     <div class="header-actions">
@@ -25,15 +25,21 @@
       </span>
       <button id="signin-btn" class="btn secondary hidden">Sign in to YouTube</button>
       <button id="signout-btn" class="btn danger hidden">Log out</button>
+      <span id="sxm-status" class="youtube-status logged-out">
+        <span class="yt-status-dot"></span>
+        <span id="sxm-status-text">SiriusXM: off</span>
+      </span>
+      <button id="sxm-signin-btn" class="btn secondary hidden">Sign in to SiriusXM</button>
+      <button id="sxm-signout-btn" class="btn danger hidden">SXM log out</button>
       <span id="engine-status" class="engine-status">Checking engine...</span>
     </div>
   </header>
 
   <main>
     <section class="card">
-      <label class="field-label" for="url-input">Video or playlist URL</label>
+      <label class="field-label" for="url-input">Video, playlist or SiriusXM episode URL</label>
       <div class="url-row">
-        <input id="url-input" type="url" spellcheck="false" placeholder="https://www.youtube.com/watch?v=..." autofocus />
+        <input id="url-input" type="url" spellcheck="false" placeholder="https://www.youtube.com/watch?v=... or https://www.siriusxm.com/player/..." autofocus />
         <button id="paste-btn" class="btn secondary" title="Paste from clipboard">Paste</button>
         <button id="download-btn" class="btn primary">Download</button>
       </div>
@@ -172,6 +178,27 @@
       <div class="modal-actions">
         <button id="login-cancel-btn" class="btn secondary">Cancel</button>
         <button id="login-retry-btn" class="btn primary">Retry with login</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="sxm-modal" class="modal-overlay hidden">
+    <div class="modal">
+      <h2>SiriusXM login required</h2>
+      <p id="sxm-msg" class="modal-msg">
+        Downloading SiriusXM episodes requires an active SiriusXM subscription. TubeGrab opens your own Edge browser
+        in a separate profile; sign in there with your email and password directly on siriusxm.com. TubeGrab never
+        sees or stores your password.
+      </p>
+      <div class="field">
+        <button id="sxm-login-open-btn" class="btn primary full">Open Edge and sign in</button>
+        <p class="modal-note">
+          In the Edge window: sign in, open the episode, and press Play. TubeGrab detects the stream automatically
+          and starts the download by itself.
+        </p>
+      </div>
+      <div class="modal-actions">
+        <button id="sxm-cancel-btn" class="btn secondary">Cancel</button>
       </div>
     </div>
   </div>

@@ -40,7 +40,15 @@ const el = {
   signinBtn: $('signin-btn'),
   youtubeStatus: $('youtube-status'),
   youtubeStatusText: $('youtube-status-text'),
-  signoutBtn: $('signout-btn')
+  signoutBtn: $('signout-btn'),
+  sxmStatus: $('sxm-status'),
+  sxmStatusText: $('sxm-status-text'),
+  sxmSigninBtn: $('sxm-signin-btn'),
+  sxmSignoutBtn: $('sxm-signout-btn'),
+  sxmModal: $('sxm-modal'),
+  sxmMsg: $('sxm-msg'),
+  sxmLoginOpenBtn: $('sxm-login-open-btn'),
+  sxmCancelBtn: $('sxm-cancel-btn')
 };
 
 let state = null;
@@ -300,6 +308,25 @@ function renderAuth(auth) {
   }
 }
 
+function renderSxmAuth(auth) {
+  const signedIn = auth ? !!auth.signedIn : false;
+  if (signedIn) {
+    el.sxmStatus.classList.add('logged-in');
+    el.sxmStatus.classList.remove('logged-out');
+    el.sxmStatusText.textContent = 'SiriusXM: on';
+    el.sxmStatus.title = 'Signed in to SiriusXM';
+    el.sxmSigninBtn.classList.add('hidden');
+    el.sxmSignoutBtn.classList.remove('hidden');
+  } else {
+    el.sxmStatus.classList.remove('logged-in');
+    el.sxmStatus.classList.add('logged-out');
+    el.sxmStatusText.textContent = 'SiriusXM: off';
+    el.sxmStatus.title = '';
+    el.sxmSigninBtn.classList.remove('hidden');
+    el.sxmSignoutBtn.classList.add('hidden');
+  }
+}
+
 function openAppLogin() {
   el.loginHint.textContent =
     'Sign in to YouTube in the Edge window that just opened. It will close automatically. Passkey or password both work.';
@@ -318,6 +345,15 @@ function showLoginModal(msg) {
 
 function hideLoginModal() {
   el.loginModal.classList.add('hidden');
+}
+
+function showSxmModal(msg) {
+  if (msg) el.sxmMsg.textContent = msg;
+  el.sxmModal.classList.remove('hidden');
+}
+
+function hideSxmModal() {
+  el.sxmModal.classList.add('hidden');
 }
 
 async function retryWithLogin() {
@@ -366,7 +402,9 @@ async function startDownload() {
   };
   setDownloading(true);
   el.progressTitle.textContent = 'Preparing...';
-  el.progressStatus.textContent = 'Contacting YouTube...';
+  el.progressStatus.textContent = /^https:\/\/(www\.)?siriusxm\.com\//i.test(url)
+    ? 'Contacting SiriusXM...'
+    : 'Contacting YouTube...';
   el.progressPercent.textContent = '0%';
   el.progressBar.classList.remove('busy');
   el.progressBar.style.width = '0%';
@@ -412,6 +450,9 @@ async function init() {
 
   const auth = await window.api.getAuth();
   renderAuth(auth);
+
+  renderSxmAuth({ signedIn: !!state.sxmSignedIn });
+  window.api.getSxmAuth().then(renderSxmAuth).catch(() => {});
 
   if (state.active) setDownloading(true);
 }
@@ -473,6 +514,33 @@ el.signoutBtn.addEventListener('click', async () => {
   await window.api.clearAuth();
   renderAuth({ signedIn: false });
   setStatus('Logged out. Cached YouTube identity cleared; age-gated videos will prompt for login again.');
+});
+
+el.sxmSigninBtn.addEventListener('click', () => {
+  setStatus('Opening Edge with the SiriusXM sign-in page. Sign in there with your email and password.');
+  window.api.openSxmLogin();
+});
+
+el.sxmSignoutBtn.addEventListener('click', async () => {
+  await window.api.clearSxmAuth();
+  renderSxmAuth({ signedIn: false });
+  setStatus('Logged out of SiriusXM. You will be prompted to sign in on the next SiriusXM download.');
+});
+
+el.sxmLoginOpenBtn.addEventListener('click', () => {
+  hideSxmModal();
+  el.progressTitle.textContent = 'Waiting for SiriusXM playback...';
+  el.progressStatus.textContent = 'In the Edge window: sign in, open the episode, press Play.';
+  el.progressBar.classList.add('busy');
+  setStatus('Sign in and play the episode in the Edge window; TubeGrab takes over automatically.');
+  window.api.openSxmLogin();
+});
+
+el.sxmCancelBtn.addEventListener('click', async () => {
+  hideSxmModal();
+  await window.api.cancelDownload();
+  setDownloading(false);
+  setStatus('SiriusXM download canceled.');
 });
 
 el.cookieBrowseBtn.addEventListener('click', async () => {
@@ -577,11 +645,67 @@ window.api.onLoginError((d) => {
 
 window.api.onAuthState((d) => renderAuth(d));
 
+window.api.onSxmAuthState((d) => renderSxmAuth(d));
+
+window.api.onSxmLoginRequired((d) => {
+  el.progressTitle.textContent = 'SiriusXM login required';
+  el.progressStatus.textContent = 'Opening the SiriusXM sign-in window...';
+  el.progressBar.classList.add('busy');
+  el.progressPercent.textContent = '';
+  setStatus('A SiriusXM subscription is required. Sign in to continue.');
+  showSxmModal();
+});
+
+window.api.onSxmLoginSuccess(() => {
+  hideSxmModal();
+  renderSxmAuth({ signedIn: true });
+  el.progressTitle.textContent = 'Signed in to SiriusXM';
+  el.progressStatus.textContent = 'Preparing download...';
+  setStatus('Signed in to SiriusXM. Starting your download...');
+});
+
+window.api.onSxmLoginClosed(() => {
+  if (!el.sxmModal.classList.contains('hidden')) return;
+  setStatus('SiriusXM sign-in window closed without completing login.');
+});
+
+window.api.onSxmLoginError((d) => {
+  setStatus('SiriusXM login could not be saved: ' + (d && d.message ? d.message : 'unknown error'));
+});
+
+window.api.onSxmStatus((d) => {
+  if (d && d.stage === 'capturing') {
+    el.progressTitle.textContent = 'Preparing SiriusXM episode...';
+    el.progressStatus.textContent = 'Opening the episode page and capturing the audio stream...';
+    el.progressPercent.textContent = '';
+    el.progressBar.classList.add('busy');
+    setStatus('Playing the episode in a background window to locate the stream.');
+  } else if (d && d.stage === 'waiting') {
+    el.progressTitle.textContent = 'Waiting for playback...';
+    el.progressStatus.textContent = 'In the SiriusXM window: paste the episode URL in the TubeGrab bar (or use the app Search), then press Play.';
+    setStatus('Waiting: navigate to the episode in the SiriusXM window and press Play.');
+  }
+});
+
 window.api.onLog((d) => pushLog(d.line));
 
 window.api.onYtDlpMissing(() => {
   setDownloading(false);
   setStatus('yt-dlp not found. Click the engine badge to locate it.');
+});
+
+window.api.onYtDlpUpdate((res) => {
+  if (!res) return;
+  if (res.status === 'updated') {
+    setStatus('Downloader updated to yt-dlp ' + res.version + '.');
+    pushLog('[updater] yt-dlp ' + (res.from || 'unknown') + ' -> ' + res.version);
+  } else if (res.status === 'failed') {
+    pushLog('[updater] update check failed: ' + res.error);
+  } else if (res.status === 'current') {
+    pushLog('[updater] yt-dlp ' + res.version + ' is current');
+  } else if (res.status === 'skipped') {
+    pushLog('[updater] update check skipped: ' + res.reason);
+  }
 });
 
 init();

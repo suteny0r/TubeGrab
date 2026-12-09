@@ -1,7 +1,7 @@
 {
   "name": "youtube-audio-downloader",
   "productName": "TubeGrab",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Download audio or video from YouTube and SiriusXM",
   "author": "TubeGrab",
   "main": "main.js",
@@ -30,7 +30,10 @@
     "files": [
       "**/*",
       "!resources/bin/**",
-      "!dist/**"
+      "!dist/**",
+      "!*.{mp4,mkv,webm,mov,mp3,m4a,wav,flac,opus,aac,part,ytdl}",
+      "!AGENTS.md",
+      "!CLAUDE.md"
     ],
     "extraResources": [
       {

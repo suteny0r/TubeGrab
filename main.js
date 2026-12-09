@@ -92,6 +92,118 @@ function isSiriusUrl(url) {
   return SXM_URL_PATTERN.test(String(url || '').trim());
 }
 
+// Venevision Play (Univtec/Immergo platform). yt-dlp has no extractor, but the
+// public API returns plain, DRM-free HLS master URLs for free content. We resolve
+// a series or episode into a playlist info JSON of url_transparent entries (so
+// yt-dlp's generic HLS extractor runs with our titles) and pass it via
+// --load-info-json. --no-clean-info-json is required or yt-dlp strips `entries`.
+const VV_URL_PATTERN = /^https?:\/\/(?:www\.)?venevisionplay\.com\/(serie|vod)\/([a-f0-9]{24})(?:[/?#]|$)/i;
+const VV_API_BASE = 'https://insight-api-shared.univtec.com/interface/pages/';
+const VV_API_HEADERS = {
+  platform: 'web',
+  'x-device-type': 'web',
+  'x-tenant-id': 'venevision',
+  'User-Agent': LOGIN_UA
+};
+
+function isVenevisionUrl(url) {
+  return VV_URL_PATTERN.test(String(url || '').trim());
+}
+
+async function vvApi(pathPart) {
+  const res = await fetch(VV_API_BASE + pathPart, {
+    headers: VV_API_HEADERS,
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!res.ok) throw new Error('Venevision Play API returned HTTP ' + res.status + ' for ' + pathPart);
+  const data = await res.json();
+  return Array.isArray(data) ? data[0] : data;
+}
+
+function vvIsPlayable(ep) {
+  return !!(ep && ep.videoUrl && ep.authorized !== false);
+}
+
+function vvEntry(ep, seriesTitle) {
+  const name = String(ep.title || ep.id).trim();
+  const title =
+    seriesTitle && !name.toLowerCase().startsWith(seriesTitle.toLowerCase()) ? seriesTitle + ' - ' + name : name;
+  return {
+    _type: 'url_transparent',
+    ie_key: 'Generic',
+    url: ep.videoUrl,
+    id: ep.id,
+    title,
+    series: seriesTitle || undefined,
+    episode: name,
+    description: ep.description || undefined,
+    thumbnail: ep.image || undefined,
+    webpage_url: 'https://www.venevisionplay.com/vod/' + ep.id
+  };
+}
+
+async function resolveVenevision(url, playlist) {
+  const m = String(url || '').trim().match(VV_URL_PATTERN);
+  if (!m) throw new Error('Not a Venevision Play URL.');
+  const kind = m[1].toLowerCase();
+  const id = m[2].toLowerCase();
+
+  if (kind === 'vod') {
+    const ep = await vvApi('vod/' + id);
+    if (!ep || !ep.id) throw new Error('Venevision Play episode not found.');
+    if (!vvIsPlayable(ep)) {
+      throw new Error('This Venevision Play episode is not available for free viewing.');
+    }
+    const entry = vvEntry(ep, ep.mainProgram ? String(ep.mainProgram).trim() : null);
+    return { url, kind, id, title: entry.title, skipped: 0, entries: [entry] };
+  }
+
+  const serie = await vvApi('series/' + id);
+  if (!serie || !serie.id) throw new Error('Venevision Play series not found.');
+  const seen = new Set();
+  const all = [];
+  for (const season of serie.seasons || []) {
+    for (const ep of season.episodes || []) {
+      if (!ep || !ep.id || seen.has(ep.id)) continue;
+      seen.add(ep.id);
+      all.push(ep);
+    }
+  }
+  const playable = all.filter(vvIsPlayable);
+  if (!playable.length) throw new Error('"' + serie.title + '" has no free episodes to download.');
+  if (!playlist) {
+    throw new Error(
+      '"' + serie.title + '" is a series page with ' + playable.length +
+        ' episodes. Tick "Treat URL as playlist" to download all of them, or paste a single episode link (venevisionplay.com/vod/...).'
+    );
+  }
+  return {
+    url,
+    kind,
+    id,
+    title: serie.title,
+    skipped: all.length - playable.length,
+    entries: playable.map((ep) => vvEntry(ep, serie.title))
+  };
+}
+
+function writeVenevisionInfoJson(resolved) {
+  const dir = path.join(app.getPath('userData'), 'venevision');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, resolved.id + '-' + Date.now() + '.info.json');
+  const info = {
+    _type: 'playlist',
+    id: resolved.id,
+    title: resolved.title,
+    extractor: 'venevisionplay',
+    extractor_key: 'VenevisionPlay',
+    webpage_url: resolved.url,
+    entries: resolved.entries
+  };
+  fs.writeFileSync(file, JSON.stringify(info), 'utf8');
+  return file;
+}
+
 const AGE_GATE_PATTERNS = [
   /sign in to confirm your age/i,
   /confirm your age/i,
@@ -314,9 +426,9 @@ const AUDIO_QUALITY_MAP = {
   worst: '9'
 };
 
-function buildArgs(settings) {
+function buildArgs(settings, inputArgs) {
   const args = ['--newline'];
-  args.push(settings.playlist ? '--yes-playlist' : '--no-playlist');
+  args.push(settings.playlist || inputArgs ? '--yes-playlist' : '--no-playlist');
 
   const type = settings.type || 'audio';
 
@@ -373,7 +485,7 @@ function buildArgs(settings) {
   if (ffmpegDir) args.push('--ffmpeg-location', ffmpegDir);
 
   args.push('-o', path.join(settings.outDir, '%(title)s.%(ext)s'));
-  args.push(settings.url);
+  args.push(...(inputArgs || [settings.url]));
   return args;
 }
 
@@ -2178,6 +2290,14 @@ function finishJob(job) {
   }
 }
 
+function removeVenevisionInfo(job) {
+  if (!job || !job.venevision || !job.venevision.infoFile) return;
+  try {
+    fs.rmSync(job.venevision.infoFile, { force: true });
+  } catch {}
+  job.venevision.infoFile = null;
+}
+
 function handleExit(job, code) {
   sxmDebug('[yt-dlp] exited code=' + code + (job.lastError ? ' lastError=' + job.lastError : ''));
   if (job.keyServer) {
@@ -2186,6 +2306,7 @@ function handleExit(job, code) {
     } catch {}
     job.keyServer = null;
   }
+  removeVenevisionInfo(job);
   if (activeJob === job) activeJob = null;
   if (!job) return;
   if (job.ageGateTriggered) return;
@@ -2203,7 +2324,8 @@ function handleExit(job, code) {
     const msg = job.lastError || `yt-dlp exited with code ${code}`;
     send('download:error', { id: job.id, message: msg });
     if (!job.sirius && FORMAT_ERROR_PATTERN.test(msg)) {
-      listFormats(job.url, !!job.settings.playlist).then((res) => {
+      const formatsUrl = job.venevision ? job.venevision.entries[0].url : job.url;
+      listFormats(formatsUrl, !job.venevision && !!job.settings.playlist).then((res) => {
         if (res.ok) {
           send('download:formats', {
             id: job.id,
@@ -2307,7 +2429,9 @@ function ensureDir(dir) {
   }
 }
 
-function launchDownload(settings, auth) {
+// `vv` (optional): a resolveVenevision() result; the job then reads a generated
+// info JSON instead of passing settings.url to yt-dlp.
+function launchDownload(settings, auth, vv) {
   const url = String(settings.url || '').trim();
   if (!/^https?:\/\/.+/.test(url)) return { ok: false, error: 'Enter a valid YouTube URL.' };
   const outDir = String(settings.outDir || '').trim();
@@ -2322,7 +2446,20 @@ function launchDownload(settings, auth) {
   if (!fs.existsSync(ytdlp)) return { ok: false, error: 'yt-dlp path no longer exists.' };
   ytdlpPath = ytdlp;
 
-  const args = [...buildArgs(settings), ...buildAuthArgs(auth)];
+  let venevision = null;
+  let inputArgs = null;
+  if (vv) {
+    let infoFile;
+    try {
+      infoFile = writeVenevisionInfoJson(vv);
+    } catch (e) {
+      return { ok: false, error: 'Could not write the Venevision Play episode list: ' + e.message };
+    }
+    venevision = { infoFile, entries: vv.entries };
+    inputArgs = ['--no-clean-info-json', '--load-info-json', infoFile];
+  }
+
+  const args = [...buildArgs(settings, inputArgs), ...buildAuthArgs(auth)];
 
   const job = {
     id: Date.now(),
@@ -2338,6 +2475,7 @@ function launchDownload(settings, auth) {
     usedCookies: !!auth,
     ageGateTriggered: false,
     sirius: false,
+    venevision,
     sxmWindow: null,
     captureCancel: null
   };
@@ -2348,6 +2486,7 @@ function launchDownload(settings, auth) {
     child = spawn(ytdlp, args, { windowsHide: true, env: ytdlpEnv() });
   } catch (err) {
     if (activeJob === job) activeJob = null;
+    removeVenevisionInfo(job);
     return { ok: false, error: 'Failed to launch yt-dlp: ' + err.message };
   }
   monitorYtDlpChild(child, job);
@@ -2374,6 +2513,15 @@ function monitorYtDlpChild(child, job) {
       if (title) {
         job.title = title[1];
         send('download:title', { id: job.id, title: title[1] });
+      }
+
+      if (job.venevision) {
+        const item = line.match(/^\[download\]\s+Downloading item (\d+) of (\d+)$/);
+        const entry = item && job.venevision.entries[Number(item[1]) - 1];
+        if (entry) {
+          job.title = item[2] === '1' ? entry.title : entry.title + ' (' + item[1] + ' of ' + item[2] + ')';
+          send('download:title', { id: job.id, title: job.title });
+        }
       }
 
       let dest = line.match(/^\[download\]\s+Destination:\s+(.+)$/);
@@ -2411,7 +2559,7 @@ function monitorYtDlpChild(child, job) {
     if (m) {
       const msg = m[1].trim();
       job.lastError = msg;
-      if (!job.sirius && isAgeGate(msg) && !job.ageGateTriggered) {
+      if (!job.sirius && !job.venevision && isAgeGate(msg) && !job.ageGateTriggered) {
         job.ageGateTriggered = true;
         job.canceled = true;
         activeJob = null;
@@ -2455,6 +2603,20 @@ ipcMain.handle('download:start', async (event, settings) => {
     });
     return launchSiriusDownload(settings);
   }
+  let vv = null;
+  if (isVenevisionUrl(settings.url)) {
+    try {
+      vv = await resolveVenevision(settings.url, !!settings.playlist);
+    } catch (e) {
+      sxmDebug('[venevision] resolve failed for ' + settings.url + ': ' + e.message);
+      return { ok: false, error: e.message };
+    }
+    sxmDebug(
+      '[venevision] resolved ' + settings.url + ' -> "' + vv.title + '", ' + vv.entries.length + ' episode(s)' +
+        (vv.skipped ? ', ' + vv.skipped + ' skipped (no stream URL or not authorized)' : '')
+    );
+    if (activeJob) return { ok: false, error: 'A download is already in progress.' };
+  }
   saveConfig({
     type: settings.type || 'audio',
     format: settings.format || 'mp3',
@@ -2463,12 +2625,20 @@ ipcMain.handle('download:start', async (event, settings) => {
     videoQuality: settings.videoQuality || 'best',
     outDir: settings.outDir || ''
   });
-  return launchDownload(settings, currentAuth());
+  return vv ? launchDownload(settings, null, vv) : launchDownload(settings, currentAuth());
 });
 
 ipcMain.handle('formats:list', async (event, settings) => {
   const url = String((settings && settings.url) || '').trim();
   if (!/^https?:\/\/.+/.test(url)) return { ok: false, error: 'Enter a valid YouTube URL.' };
+  if (isVenevisionUrl(url)) {
+    try {
+      const vv = await resolveVenevision(url, true);
+      return listFormats(vv.entries[0].url, false);
+    } catch (e) {
+      return { ok: false, error: e.message };
+    }
+  }
   return listFormats(url, !!(settings && settings.playlist));
 });
 

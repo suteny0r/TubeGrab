@@ -383,7 +383,7 @@ async function startDownload() {
   showFormatWarning('');
   const url = el.urlInput.value.trim();
   if (!url) {
-    showHint('Enter a YouTube URL first.');
+    showHint('Enter a URL first.');
     return;
   }
   const sel = el.formatSelect.value;
@@ -404,7 +404,9 @@ async function startDownload() {
   el.progressTitle.textContent = 'Preparing...';
   el.progressStatus.textContent = /^https:\/\/(www\.)?siriusxm\.com\//i.test(url)
     ? 'Contacting SiriusXM...'
-    : 'Contacting YouTube...';
+    : /^https?:\/\/(www\.)?venevisionplay\.com\//i.test(url)
+      ? 'Contacting Venevision Play...'
+      : 'Contacting YouTube...';
   el.progressPercent.textContent = '0%';
   el.progressBar.classList.remove('busy');
   el.progressBar.style.width = '0%';
